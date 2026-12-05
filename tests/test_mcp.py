@@ -282,6 +282,7 @@ def test_animate_model_worker_smoke(tmp_path: Path, style: str) -> None:
     assert result["style"] == style
     assert result["media_type"] == "image/gif"
     assert result["frame_count"] >= 1
+    assert result["loop"] is False  # A play-once GIF has no loop extension to read back.
     assert result["width"] > 0
     assert result["height"] > 0
     assert result["bytes"] == output_path.stat().st_size
