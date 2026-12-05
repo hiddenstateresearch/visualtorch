@@ -144,9 +144,12 @@ def test_output_path_resolution(tmp_path: Path) -> None:
 
     animated = resolve_output_path("nested/reveal.png", str(tmp_path), "lenet", job="animate")
     assert animated == (tmp_path / "nested" / "reveal.gif").resolve()
+    # Supported animation suffixes are kept, normalized to lowercase. Compare names as strings:
+    # Windows path equality ignores case.
     for suffix in (".gif", ".apng", ".webp", ".WEBP"):
         kept = resolve_output_path(f"nested/reveal{suffix}", str(tmp_path), "lenet", job="animate")
-        assert kept == (tmp_path / "nested" / f"reveal{suffix}").resolve()
+        assert kept.parent == (tmp_path / "nested").resolve()
+        assert kept.name == f"reveal{suffix.lower()}"
     assert resolve_output_path(None, str(tmp_path), "lenet", job="animate").suffix == ".gif"
 
     (tmp_path / "diagram").mkdir()
