@@ -90,7 +90,11 @@ Render an animated GIF that reveals the architecture one column at a time. It ac
 model and output parameters. Set its animation timing inside `options`:
 
 - `frame_duration`: milliseconds for each intermediate frame (default `600`);
-- `final_hold_duration`: milliseconds to hold the completed diagram (default `1500`); and
+- `final_hold_duration`: milliseconds to hold the completed diagram (default `1500`);
+- `fade_in_duration`: milliseconds of cross-fade on each newly revealed column, instead of
+  popping it in (default `0`, no fade);
+- `fade_in_steps`: how many interpolated frames one fade is drawn over (default `5`), each
+  lasting `fade_in_duration / fade_in_steps`; and
 - `loop`: whether the GIF repeats (default `true`).
 
 ### `visualtorch_capabilities`

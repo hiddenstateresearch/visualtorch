@@ -146,8 +146,9 @@ def animate_model(
 ) -> dict[str, Any]:
     """Animate a PyTorch model to a GIF in an isolated worker process.
 
-    Animation controls such as ``frame_duration``, ``final_hold_duration``, and
-    ``loop`` are supplied through ``options`` together with style-specific options.
+    Animation controls such as ``frame_duration``, ``final_hold_duration``, ``loop``,
+    ``fade_in_duration``, and ``fade_in_steps`` are supplied through ``options`` together with
+    style-specific options.
     """
     return _run_job(
         job="animate",

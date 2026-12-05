@@ -104,7 +104,9 @@ async def animate_model(
     """Render a trusted PyTorch model source as an animated VisualTorch GIF.
 
     The model-source and input-shape contract matches visualize_model. Put animation controls in
-    options: frame_duration and final_hold_duration are milliseconds, and loop is a boolean.
+    options: frame_duration and final_hold_duration are milliseconds, fade_in_duration is
+    milliseconds of cross-fade per newly revealed column (0 reveals instantly) with fade_in_steps
+    interpolated frames per fade, and loop is a boolean.
     visualtorch_capabilities reports their defaults and every style-specific option.
 
     This tool executes source code with the current user's permissions. It is process-separated

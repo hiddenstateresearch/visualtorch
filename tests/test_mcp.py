@@ -210,6 +210,8 @@ def test_worker_rejects_invalid_json_option_encodings(
     [
         ({"frame_duration": 0}, ValueError, "frame_duration must be a positive integer"),
         ({"final_hold_duration": True}, ValueError, "final_hold_duration must be a positive integer"),
+        ({"fade_in_duration": -1}, ValueError, "fade_in_duration must be a non-negative integer"),
+        ({"fade_in_steps": 0}, ValueError, "fade_in_steps must be a positive integer"),
         ({"loop": 1}, TypeError, "loop must be a boolean"),
     ],
 )
@@ -283,6 +285,29 @@ def test_animate_model_worker_smoke(tmp_path: Path, style: str) -> None:
     assert result["width"] > 0
     assert result["height"] > 0
     assert result["bytes"] == output_path.stat().st_size
+
+
+@pytest.mark.parametrize("style", ["graph", "flow", "lenet"])
+def test_animate_model_worker_forwards_fade_in_options(tmp_path: Path, style: str) -> None:
+    """Fade options reach VisualTorch: the same model yields interpolated extra frames."""
+    base_options: dict[str, object] = {"show_input": False, "frame_duration": 10, "final_hold_duration": 10}
+    if style == "graph":
+        base_options["show_neurons"] = False
+
+    def animate_to(name: str, extra: dict[str, object]) -> dict[str, object]:
+        return animate_model(
+            source=MODEL_SOURCE,
+            input_shape=(1, 1, 2, 2),
+            style=style,
+            output_path=f"{name}.gif",
+            output_dir=str(tmp_path),
+            options={**base_options, **extra},
+            timeout_seconds=30,
+        )
+
+    instant = animate_to("instant", {})
+    faded = animate_to("faded", {"fade_in_duration": 40, "fade_in_steps": 4})
+    assert faded["frame_count"] == instant["frame_count"] + (instant["frame_count"] - 1) * 4
 
 
 def test_render_model_keeps_source_stdout_out_of_protocol(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

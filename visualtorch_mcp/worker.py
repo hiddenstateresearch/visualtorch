@@ -361,10 +361,16 @@ def _coerce_font(value: object) -> object:
 
 def _validate_animation_options(options: dict[str, Any]) -> None:
     """Validate the shared JSON animation controls before calling VisualTorch."""
-    for name in ("frame_duration", "final_hold_duration"):
+    bounds = (
+        ("frame_duration", 1, "a positive integer number of milliseconds"),
+        ("final_hold_duration", 1, "a positive integer number of milliseconds"),
+        ("fade_in_duration", 0, "a non-negative integer number of milliseconds"),
+        ("fade_in_steps", 1, "a positive integer number of frames"),
+    )
+    for name, minimum, expected in bounds:
         value = options.get(name)
-        if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 1):
-            message = f"{name} must be a positive integer number of milliseconds."
+        if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < minimum):
+            message = f"{name} must be {expected}."
             raise ValueError(message)
     if "loop" in options and not isinstance(options["loop"], bool):
         message = "loop must be a boolean."

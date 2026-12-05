@@ -12,7 +12,7 @@ from collections.abc import Callable
 
 import pytest
 import torch
-from PIL import Image, ImageSequence
+from PIL import Image, ImageChops, ImageSequence, ImageStat
 from torch import nn
 from visualtorch import animate
 from visualtorch.backend import extract_architecture
@@ -30,6 +30,11 @@ _STATIC_VIEW_FUNCS: dict[str, Callable] = {
     "lenet": lenet_view,
 }
 _STYLES = list(_STATIC_VIEW_FUNCS)
+
+# Shared fade config for the fade-in tests: 300ms total, split into 3 interpolated frames of 100ms
+# each, which round-trips through GIF's whole-centisecond delays without any rounding.
+_FADE_DURATION = 300
+_FADE_STEPS = 3
 
 
 @pytest.fixture
@@ -118,6 +123,11 @@ def _non_background_pixel_count(img: Image.Image, background_fill: str = "white"
     """Count pixels differing from `background_fill`, as a proxy for "how much has been drawn"."""
     bg = Image.new("RGB", (1, 1), background_fill).getpixel((0, 0))
     return sum(1 for pixel in img.convert("RGB").getdata() if pixel != bg)
+
+
+def _difference_from(img: Image.Image, reference: Image.Image) -> int:
+    """Total per-channel difference between two frames, as a proxy for "how far apart they are"."""
+    return sum(ImageStat.Stat(ImageChops.difference(img.convert("RGB"), reference.convert("RGB"))).sum)
 
 
 @pytest.mark.parametrize("style", _STYLES)
@@ -322,3 +332,195 @@ def test_animate_rejects_typo_d_kwarg(sequential_model: nn.Module) -> None:
     """A typo'd kwarg should raise TypeError, not be silently ignored."""
     with pytest.raises(TypeError):
         animate(sequential_model, (1, 3, 8, 8), style="graph", nod_size=20)
+
+
+def _animate_with_fade(model: nn.Module, input_shape: tuple, style: str, **kwargs: object) -> list[Image.Image]:
+    """Animate with the shared fade config, so each test only spells out what it varies."""
+    frames = animate(
+        model,
+        input_shape,
+        style=style,
+        fade_in_duration=_FADE_DURATION,
+        fade_in_steps=_FADE_STEPS,
+        **kwargs,
+    )
+    assert isinstance(frames, list)  # to_file wasn't passed by any fade test
+    return frames
+
+
+@pytest.mark.parametrize("style", _STYLES)
+def test_fade_in_defaults_to_instant_reveal(style: str, sequential_model: nn.Module) -> None:
+    """Omitting the fade options reproduces the pre-fade output frame for frame."""
+    input_shape = (1, 3, 8, 8)
+    default_frames = animate(sequential_model, input_shape, style=style)
+    explicitly_off = animate(sequential_model, input_shape, style=style, fade_in_duration=0)
+    assert [frame.tobytes() for frame in explicitly_off] == [frame.tobytes() for frame in default_frames]
+
+
+@pytest.mark.parametrize("style", _STYLES)
+def test_fade_in_inserts_interpolated_frames(style: str, sequential_model: nn.Module) -> None:
+    """Every transition gains `fade_in_steps` interpolated frames, and nothing else changes."""
+    input_shape = (1, 3, 8, 8)
+    plain = animate(sequential_model, input_shape, style=style)
+    faded = _animate_with_fade(sequential_model, input_shape, style)
+    assert len(faded) == len(plain) + (len(plain) - 1) * _FADE_STEPS
+
+
+@pytest.mark.parametrize("style", _STYLES)
+def test_fade_in_keeps_every_reveal_frame(style: str, sequential_model: nn.Module) -> None:
+    """The reveal frames survive unchanged, at their stride-shifted positions - including frame 0."""
+    input_shape = (1, 3, 8, 8)
+    plain = animate(sequential_model, input_shape, style=style)
+    faded = _animate_with_fade(sequential_model, input_shape, style)
+    stride = _FADE_STEPS + 1
+    revealed = [faded[index * stride] for index in range(len(plain))]
+    assert [frame.tobytes() for frame in revealed] == [frame.tobytes() for frame in plain]
+
+
+@pytest.mark.parametrize("style", _STYLES)
+def test_fade_in_steps_progress_towards_their_reveal_frame(style: str, residual_model: nn.Module) -> None:
+    """Each interpolated frame moves steadily away from the previous frame and towards the next."""
+    input_shape = (1, 4, 8, 8)
+    plain = animate(residual_model, input_shape, style=style)
+    faded = _animate_with_fade(residual_model, input_shape, style)
+    stride = _FADE_STEPS + 1
+    for index in range(len(plain) - 1):
+        preceding, following = plain[index], plain[index + 1]
+        steps = [faded[index * stride + step] for step in range(1, stride)]
+
+        distances_from_preceding = [_difference_from(step, preceding) for step in steps]
+        distances_to_following = [_difference_from(step, following) for step in steps]
+
+        # Both directions must move monotonically, and never land exactly on either end: a fade
+        # is neither an instant jump nor a repeated frame.
+        assert distances_from_preceding == sorted(distances_from_preceding)
+        assert distances_from_preceding[0] > 0
+        assert distances_to_following == sorted(distances_to_following, reverse=True)
+        assert distances_to_following[-1] > 0
+
+
+@pytest.mark.parametrize("style", _STYLES)
+def test_fade_in_leaves_already_revealed_pixels_untouched(style: str, residual_model: nn.Module) -> None:
+    """Only what differs between two reveal frames fades - identical pixels pass through unchanged."""
+    input_shape = (1, 4, 8, 8)
+    plain = animate(residual_model, input_shape, style=style)
+    faded = _animate_with_fade(residual_model, input_shape, style)
+    stride = _FADE_STEPS + 1
+    for index in range(len(plain) - 1):
+        preceding = plain[index].convert("RGB").tobytes()
+        following = plain[index + 1].convert("RGB").tobytes()
+        untouched = [
+            offset
+            for offset in range(0, len(preceding), 3)
+            if preceding[offset : offset + 3] == following[offset : offset + 3]
+        ]
+        # A revealed column is a small part of the canvas, so most of it must be untouched.
+        assert untouched
+        for step in range(1, stride):
+            step_bytes = faded[index * stride + step].convert("RGB").tobytes()
+            assert all(step_bytes[offset : offset + 3] == preceding[offset : offset + 3] for offset in untouched)
+
+
+@pytest.mark.parametrize("style", _STYLES)
+def test_fade_in_frame_durations_round_trip(style: str, sequential_model: nn.Module, tmp_path: object) -> None:
+    """A saved fade spends `fade_in_duration / fade_in_steps` per interpolated frame."""
+    out_path = tmp_path / "fade.gif"
+    plain = animate(sequential_model, (1, 3, 8, 8), style=style)
+    animate(
+        sequential_model,
+        (1, 3, 8, 8),
+        style=style,
+        to_file=str(out_path),
+        frame_duration=200,
+        final_hold_duration=700,
+        fade_in_duration=_FADE_DURATION,
+        fade_in_steps=_FADE_STEPS,
+    )
+
+    expected_durations: list[int] = []
+    for index in range(len(plain)):
+        if index:
+            expected_durations += [_FADE_DURATION // _FADE_STEPS] * _FADE_STEPS
+        expected_durations.append(700 if index == len(plain) - 1 else 200)
+
+    with Image.open(out_path) as saved:
+        assert [frame.info["duration"] for frame in ImageSequence.Iterator(saved)] == expected_durations
+
+
+def test_fade_in_step_duration_floors_at_gif_granularity(
+    sequential_model: nn.Module,
+    tmp_path: object,
+) -> None:
+    """A fade shorter than 10ms per step still writes delays a GIF can actually store."""
+    out_path = tmp_path / "tiny-fade.gif"
+    animate(
+        sequential_model,
+        (1, 3, 8, 8),
+        style="flow",
+        to_file=str(out_path),
+        frame_duration=100,
+        final_hold_duration=100,
+        fade_in_duration=5,
+        fade_in_steps=5,
+    )
+    with Image.open(out_path) as saved:
+        durations = [frame.info["duration"] for frame in ImageSequence.Iterator(saved)]
+    assert set(durations) == {10, 100}
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"fade_in_duration": -1},
+        {"fade_in_duration": _FADE_DURATION, "fade_in_steps": 0},
+    ],
+)
+def test_animate_rejects_invalid_fade_options(kwargs: dict, sequential_model: nn.Module) -> None:
+    """A negative duration or a step count of zero should raise, not silently misbehave."""
+    with pytest.raises(ValueError, match="fade_in"):
+        animate(sequential_model, (1, 3, 8, 8), style="flow", **kwargs)
+
+
+@pytest.mark.parametrize("style", _STYLES)
+def test_to_file_png_writes_animated_png_that_keeps_alpha(
+    style: str,
+    sequential_model: nn.Module,
+    tmp_path: object,
+) -> None:
+    """A `.png` path writes an APNG: every frame, exact timing, and alpha GIF would flatten."""
+    out_path = tmp_path / "reveal.png"
+    plain = animate(sequential_model, (1, 3, 8, 8), style=style)
+    result = animate(
+        sequential_model,
+        (1, 3, 8, 8),
+        style=style,
+        to_file=str(out_path),
+        background_fill=(255, 255, 255, 0),
+        frame_duration=200,
+        final_hold_duration=700,
+    )
+
+    assert result is None
+    with Image.open(out_path) as saved:
+        assert saved.format == "PNG"
+        assert saved.mode == "RGBA"
+        assert saved.n_frames == len(plain)
+        # GIF would flatten this to an opaque near-white; APNG keeps the background transparent.
+        assert saved.convert("RGBA").getpixel((0, 0))[3] == 0
+        durations = []
+        for index in range(saved.n_frames):
+            saved.seek(index)
+            durations.append(saved.info["duration"])
+
+    assert [int(duration) for duration in durations] == [200] * (len(plain) - 1) + [700]
+
+
+@pytest.mark.parametrize("filename", ["reveal.mp4", "reveal.jpg", "reveal.gif.bak", "reveal"])
+def test_to_file_rejects_formats_that_cannot_animate(
+    filename: str,
+    sequential_model: nn.Module,
+    tmp_path: object,
+) -> None:
+    """A static-only destination should raise, not silently write a single frame."""
+    with pytest.raises(ValueError, match="Unsupported animation output format"):
+        animate(sequential_model, (1, 3, 8, 8), style="flow", to_file=str(tmp_path / filename))

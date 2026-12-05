@@ -567,10 +567,12 @@ def _flow_view_animate(
     frame_duration: int = 600,
     final_hold_duration: int = 1500,
     loop: bool = True,
+    fade_in_duration: int = 0,
+    fade_in_steps: int = 5,
 ) -> list[PIL.Image] | None:
     """Generate an animated GIF revealing a flow-style visualization one column at a time.
 
-    Every parameter matches `flow_view()` exactly (same behavior, same defaults), plus the 3
+    Every parameter matches `flow_view()` exactly (same behavior, same defaults), plus the 5
     animation-only parameters at the end - see `to_file`/the return value note below for the one
     behavioral difference.
 
@@ -586,8 +588,11 @@ def _flow_view_animate(
             `nn.Embedding`, which rejects a float index tensor): pass `torch.long`, or - for a
             model with multiple input tensors of different kinds - a tuple of per-tensor dtypes,
             e.g. `(torch.long, None)`.
-        to_file (str, optional): Path to write the animated GIF to. See the Returns note below -
-            unlike `flow_view()`, providing None returns the frame list instead of writing a file.
+        to_file (str, optional): Path to write the animation to. The format comes from the
+            extension: `.gif` for a GIF, or `.png`/`.apng` for an animated PNG, which keeps full
+            color and alpha where GIF quantizes to 256 colors and flattens translucency. Any
+            other extension raises ValueError. Unlike `flow_view()`, providing None returns the
+            frame list instead of writing a file.
         min_z (int, optional): Minimum size in pixels that a layer will have along the z-axis.
         min_xy (int, optional): Minimum size in pixels that a layer will have along the x and y axes.
         max_z (int, optional): Maximum size in pixels that a layer will have along the z-axis.
@@ -636,17 +641,23 @@ def _flow_view_animate(
             displayed before the GIF loops - gives a viewer time to actually see the complete
             diagram rather than immediately looping.
         loop (bool, optional): If True, the GIF loops forever. If False, it plays once.
+        fade_in_duration (int, optional): Milliseconds spent fading each newly revealed column
+            in, split across `fade_in_steps` interpolated frames. Defaults to 0 - every column
+            appears instantly, with no interpolated frames.
+        fade_in_steps (int, optional): How many interpolated frames make up one fade. Defaults to
+            5; each is displayed for `fade_in_duration / fade_in_steps` milliseconds, floored at
+            10ms - the shortest delay a GIF can express.
 
     Note:
         GIF output does not support full alpha transparency - a translucent `background_fill` is
-        flattened by the GIF format itself, unlike the static `flow_view()`'s PNG output.
+        flattened by the GIF format itself, unlike the static `flow_view()`'s PNG output. Write
+        to `.png` instead for an animated PNG that keeps the alpha.
 
     Returns:
         list[Image.Image] | None: The rendered frames (one per column, in reveal order) if
-        `to_file` is None. If `to_file` is given, the GIF is written to that path and `None` is
-        returned instead - unlike `flow_view()`, which always returns the image even when also
-        writing to a file. `to_file` should end in `.gif`; a mismatched extension will not raise,
-        it will silently save only the first frame.
+        `to_file` is None. If `to_file` is given, the animation is written to that path and
+        `None` is returned instead - unlike `flow_view()`, which always returns the image even
+        when also writing to a file.
     """
     setup = _prepare_flow_render(
         model,
@@ -704,6 +715,8 @@ def _flow_view_animate(
         frame_duration=frame_duration,
         final_hold_duration=final_hold_duration,
         loop=loop,
+        fade_in_duration=fade_in_duration,
+        fade_in_steps=fade_in_steps,
     )
 
 

@@ -220,6 +220,20 @@ ANIMATION_OPTIONS: dict[str, dict[str, object]] = {
         "default": True,
         "description": "Loop forever when true; play once when false.",
     },
+    "fade_in_duration": {
+        "type": "integer",
+        "default": 0,
+        "minimum": 0,
+        "unit": "milliseconds",
+        "description": "Milliseconds spent fading each newly revealed column in; 0 disables the fade.",
+    },
+    "fade_in_steps": {
+        "type": "integer",
+        "default": 5,
+        "minimum": 1,
+        "unit": "frames per fade",
+        "description": "Interpolated frames per fade; each lasts fade_in_duration / fade_in_steps.",
+    },
 }
 
 DOCS_PAGES: dict[str, DocsPage] = {
