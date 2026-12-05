@@ -174,14 +174,14 @@ names keep a `.gif`, `.apng`, or `.webp` suffix, and any other suffix, `.png` in
 
 A successful tool result is structured data containing at least:
 
-| Field             | Meaning                                               |
-| ----------------- | ----------------------------------------------------- |
-| `output_path`     | Absolute path to the generated file.                  |
-| `kind`            | `image` for a static render or `animation` for an animation. |
-| `style`           | Canonical style used for the render.                  |
+| Field             | Meaning                                                              |
+| ----------------- | -------------------------------------------------------------------- |
+| `output_path`     | Absolute path to the generated file.                                 |
+| `kind`            | `image` for a static render or `animation` for an animation.         |
+| `style`           | Canonical style used for the render.                                 |
 | `media_type`      | MIME type (`image/png`, `image/gif`, `image/apng`, or `image/webp`). |
-| `width`, `height` | Pixel dimensions.                                     |
-| `bytes`           | Generated file size.                                  |
+| `width`, `height` | Pixel dimensions.                                                    |
+| `bytes`           | Generated file size.                                                 |
 
 Static results also report the Pillow `mode` when available. Animation results additionally report
 `frame_count`, `durations_ms`, and `loop`, read back from the generated animation. Hosts should use the
