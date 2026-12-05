@@ -39,7 +39,7 @@ cross-fading each newly revealed column in rather than popping it in, via
 
 <div align="center">
 
-![Animated VisualTorch Example](https://raw.githubusercontent.com/hiddenstateresearch/visualtorch/57ce9d41e7a2dfdb76c4b6cf0df82b0c5c0846e5/docs/source/_static/images/banners/readme-animated-demo.gif)
+![Animated VisualTorch Example](https://raw.githubusercontent.com/hiddenstateresearch/visualtorch/fefcfb48867c0aff861be3817ee960d54c9278d7/docs/source/_static/images/banners/readme-animated-demo.gif)
 
 </div>
 
