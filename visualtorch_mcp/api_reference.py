@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from . import MCP_API_VERSION, __version__
 
@@ -200,50 +201,74 @@ OPTION_DESCRIPTIONS = {
     "offset_z": "Depth-axis offset between LeNet-style feature-map planes.",
 }
 
-# Animated containers animate_model can write, keyed by output suffix: (Pillow format, media type).
-# `.png` is deliberately absent: a habitual `.png` name is normalized to the default `.gif`, so an
-# animated PNG has to be asked for explicitly as `.apng`.
-ANIMATION_OUTPUT_FORMATS: dict[str, tuple[str, str]] = {
-    ".gif": ("GIF", "image/gif"),
-    ".apng": ("PNG", "image/apng"),
-    ".webp": ("WEBP", "image/webp"),
+
+# Animated containers animate_model can write, keyed by output suffix. `.png` is deliberately
+# absent: a habitual `.png` name is normalized to the default `.gif`, so an animated PNG has to be
+# asked for explicitly as `.apng`.
+class AnimationOutputFormat(NamedTuple):
+    """How animate_model writes and verifies one animated container."""
+
+    pillow_format: str
+    media_type: str
+    # Granularity of stored frame delays: GIF keeps hundredths of a second, APNG and WebP keep ms.
+    delay_resolution_ms: int
+
+
+ANIMATION_OUTPUT_FORMATS: dict[str, AnimationOutputFormat] = {
+    ".gif": AnimationOutputFormat("GIF", "image/gif", 10),
+    ".apng": AnimationOutputFormat("PNG", "image/apng", 1),
+    ".webp": AnimationOutputFormat("WEBP", "image/webp", 1),
 }
 DEFAULT_ANIMATION_SUFFIX = ".gif"
+# Viewers slow frame delays of 10 ms or less down to about 100 ms, so 20 ms is the shortest delay
+# that plays as requested; GIF's 16-bit count of hundredths caps delays at 655350 ms.
+MIN_FRAME_DURATION_MS = 20
+MAX_FRAME_DURATION_MS = 655_350
+
+_DELAY_NOTE = (
+    f"Must be between {MIN_FRAME_DURATION_MS} and {MAX_FRAME_DURATION_MS}: viewers slow shorter delays down to "
+    "about 100 ms, and GIF cannot store longer ones. GIF stores delays in 10 ms steps, so GIF values are "
+    "rounded to the nearest 10 ms. null selects the default."
+)
 
 ANIMATION_OPTIONS: dict[str, dict[str, object]] = {
     "frame_duration": {
-        "type": "integer",
+        "type": "integer | null",
         "default": 600,
-        "minimum": 1,
+        "minimum": MIN_FRAME_DURATION_MS,
+        "maximum": MAX_FRAME_DURATION_MS,
         "unit": "milliseconds",
-        "description": "Display duration for each intermediate reveal frame.",
+        "description": f"Display duration for each intermediate reveal frame. {_DELAY_NOTE}",
     },
     "final_hold_duration": {
-        "type": "integer",
+        "type": "integer | null",
         "default": 1500,
-        "minimum": 1,
+        "minimum": MIN_FRAME_DURATION_MS,
+        "maximum": MAX_FRAME_DURATION_MS,
         "unit": "milliseconds",
-        "description": "Display duration for the final complete architecture frame.",
+        "description": f"Display duration for the final complete architecture frame. {_DELAY_NOTE}",
     },
     "loop": {
-        "type": "boolean",
+        "type": "boolean | null",
         "default": True,
-        "description": "Loop forever when true; play once when false.",
+        "description": "Loop forever when true; play once when false. null selects the default.",
     },
     "fade_in_duration": {
-        "type": "integer",
+        "type": "integer | null",
         "default": 0,
         "minimum": 0,
         "unit": "milliseconds",
-        "description": "Milliseconds spent fading each newly revealed column in; 0 disables the fade.",
+        "description": "Milliseconds spent fading each newly revealed column in; 0 disables the fade. null selects "
+        "the default.",
     },
     "fade_in_steps": {
-        "type": "integer",
+        "type": "integer | null",
         "default": 5,
         "minimum": 1,
         "unit": "frames per fade",
         "description": (
-            "Interpolated frames per fade; each lasts about fade_in_duration / fade_in_steps, never under 20ms."
+            "Interpolated frames per fade; each lasts about fade_in_duration / fade_in_steps, never under 20ms. "
+            "null selects the default."
         ),
     },
 }
@@ -298,7 +323,8 @@ def docs_manifest(style: str | None = None) -> str:
     """Return upstream VisualTorch docs links without duplicating API documentation."""
     keys = ["index", "installation", "render", "flow", "graph", "lenet", "examples"]
     if style is not None:
-        keys = [normalize_style_name(style)]
+        # Keep the render() page, which the MCP tools call, next to the style's own page.
+        keys = ["index", "render", normalize_style_name(style), "examples"]
 
     lines = [
         "Upstream VisualTorch documentation:",
@@ -377,7 +403,10 @@ def capabilities_manifest(style: str | None = None) -> dict[str, object]:
                 "media_type": ANIMATION_OUTPUT_FORMATS[DEFAULT_ANIMATION_SUFFIX][1],
                 "default_extension": DEFAULT_ANIMATION_SUFFIX,
                 # GIF is the most portable; APNG and WebP keep full color and alpha.
-                "media_types": {suffix: media_type for suffix, (_, media_type) in ANIMATION_OUTPUT_FORMATS.items()},
+                "media_types": {suffix: spec.media_type for suffix, spec in ANIMATION_OUTPUT_FORMATS.items()},
+                "delay_resolution_ms": {
+                    suffix: spec.delay_resolution_ms for suffix, spec in ANIMATION_OUTPUT_FORMATS.items()
+                },
                 "metadata": [
                     "output_path",
                     "kind",

@@ -3,23 +3,35 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import importlib
 import json
+import os
 import shutil
+import stat
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import MISSING, fields
 from pathlib import Path
 
 import pytest
-from visualtorch_mcp.api_reference import capabilities_manifest, normalize_style_name
+from PIL import Image
+from visualtorch_mcp._files import publish_artifact, reserve_staging_path
+from visualtorch_mcp.api_reference import capabilities_manifest, docs_manifest, normalize_style_name
 from visualtorch_mcp.runner import (
     animate_model,
     normalize_input_shape,
     render_model,
     resolve_output_path,
 )
-from visualtorch_mcp.worker import _coerce_options, _restore_tuples, _validate_animation_options
+from visualtorch_mcp.worker import (
+    _coerce_options,
+    _prepare_animation_options,
+    _restore_tuples,
+    _validate_animation_options,
+)
 
 MODEL_SOURCE = "import torch\nmodel = torch.nn.Sequential(torch.nn.Flatten(), torch.nn.Linear(4, 2))"
 
@@ -144,12 +156,12 @@ def test_output_path_resolution(tmp_path: Path) -> None:
 
     animated = resolve_output_path("nested/reveal.png", str(tmp_path), "lenet", job="animate")
     assert animated == (tmp_path / "nested" / "reveal.gif").resolve()
-    # Supported animation suffixes are kept, normalized to lowercase. Compare names as strings:
+    # Supported animation suffixes are kept as written, case included. Compare names as strings:
     # Windows path equality ignores case.
     for suffix in (".gif", ".apng", ".webp", ".WEBP"):
         kept = resolve_output_path(f"nested/reveal{suffix}", str(tmp_path), "lenet", job="animate")
         assert kept.parent == (tmp_path / "nested").resolve()
-        assert kept.name == f"reveal{suffix.lower()}"
+        assert kept.name == f"reveal{suffix}"
     assert resolve_output_path(None, str(tmp_path), "lenet", job="animate").suffix == ".gif"
 
     (tmp_path / "diagram").mkdir()
@@ -220,8 +232,10 @@ def test_worker_rejects_invalid_json_option_encodings(
 @pytest.mark.parametrize(
     ("options", "error", "match"),
     [
-        ({"frame_duration": 0}, ValueError, "frame_duration must be a positive integer"),
-        ({"final_hold_duration": True}, ValueError, "final_hold_duration must be a positive integer"),
+        ({"frame_duration": 0}, ValueError, "frame_duration must be an integer number of milliseconds"),
+        ({"frame_duration": 10}, ValueError, "between 20 and 655350"),
+        ({"final_hold_duration": 655351}, ValueError, "between 20 and 655350"),
+        ({"final_hold_duration": True}, ValueError, "final_hold_duration must be an integer"),
         ({"fade_in_duration": -1}, ValueError, "fade_in_duration must be a non-negative integer"),
         ({"fade_in_steps": 0}, ValueError, "fade_in_steps must be a positive integer"),
         ({"loop": 1}, TypeError, "loop must be a boolean"),
@@ -270,8 +284,8 @@ def test_animate_model_worker_smoke(tmp_path: Path, style: str) -> None:
     """Animate every canonical style and report verified GIF metadata."""
     options: dict[str, object] = {
         "show_input": False,
-        "frame_duration": 1,
-        "final_hold_duration": 1,
+        "frame_duration": 20,
+        "final_hold_duration": 20,
         "loop": False,
     }
     if style == "graph":
@@ -326,7 +340,7 @@ def test_animate_model_worker_writes_apng_and_webp(tmp_path: Path, suffix: str, 
 @pytest.mark.parametrize("style", ["graph", "flow", "lenet"])
 def test_animate_model_worker_forwards_fade_in_options(tmp_path: Path, style: str) -> None:
     """Fade options reach VisualTorch: the same model yields interpolated extra frames."""
-    base_options: dict[str, object] = {"show_input": False, "frame_duration": 10, "final_hold_duration": 10}
+    base_options: dict[str, object] = {"show_input": False, "frame_duration": 20, "final_hold_duration": 20}
     if style == "graph":
         base_options["show_neurons"] = False
 
@@ -547,7 +561,7 @@ def test_worker_protocol_keeps_stdout_json(
     payload_path = tmp_path / "payload.json"
     options: dict[str, object] = {"show_neurons": False, "show_input": False}
     if job == "animate":
-        options.update({"frame_duration": 1, "final_hold_duration": 1, "loop": False})
+        options.update({"frame_duration": 20, "final_hold_duration": 20, "loop": False})
     payload_path.write_text(
         json.dumps(
             {
@@ -654,8 +668,8 @@ def test_mcp_stdio_end_to_end(tmp_path: Path) -> None:
                     "output_dir": str(tmp_path),
                     "options": {
                         "show_input": False,
-                        "frame_duration": 1,
-                        "final_hold_duration": 1,
+                        "frame_duration": 20,
+                        "final_hold_duration": 20,
                         "loop": False,
                     },
                     "timeout_seconds": 30,
@@ -693,3 +707,583 @@ def test_mcp_stdio_end_to_end(tmp_path: Path) -> None:
     assert not animation_result.isError
     assert (tmp_path / "stdio-static.png").is_file()
     assert (tmp_path / "stdio-animation.gif").is_file()
+
+
+def test_default_output_dir_ignores_server_working_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolve the default and relative output directories per call, never from the host's cwd."""
+    home = tmp_path / "home"
+    host_cwd = tmp_path / "host-cwd"
+    workdir = tmp_path / "project"
+    for directory in (home, host_cwd, workdir):
+        directory.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.chdir(host_cwd)
+    default_dir = (home / "visualtorch_outputs").resolve()
+
+    assert resolve_output_path("architecture.png", None, "graph").parent == default_dir
+    assert resolve_output_path(None, None, "graph").parent == default_dir
+    assert resolve_output_path("a.png", "diagrams", "graph") == default_dir / "diagrams" / "a.png"
+    in_workdir = resolve_output_path("a.png", "diagrams", "graph", workdir=workdir)
+    assert in_workdir == (workdir / "diagrams" / "a.png").resolve()
+    assert not list(host_cwd.iterdir())
+
+
+def test_runner_rejects_relative_workdir(tmp_path: Path) -> None:
+    """Refuse a workdir that would depend on the server's working directory."""
+    with pytest.raises(ValueError, match="workdir must be an absolute path"):
+        render_model(source=MODEL_SOURCE, input_shape=[1, 1, 2, 2], output_dir=str(tmp_path), workdir="project")
+
+
+@pytest.mark.parametrize(
+    ("requested", "job", "expected"),
+    [
+        ("resnet-1.5", "render", "resnet-1.5.png"),
+        ("model_v1.1", "render", "model_v1.1.png"),
+        ("model_v1.2", "render", "model_v1.2.png"),
+        ("Diagram.PNG", "render", "Diagram.PNG"),
+        ("diagram.jpeg", "render", "diagram.png"),
+        ("reveal.v2.png", "animate", "reveal.v2.gif"),
+        ("Reveal.GIF", "animate", "Reveal.GIF"),
+        ("figure.avif", "render", "figure.png"),
+    ],
+)
+def test_output_suffix_keeps_dotted_names(tmp_path: Path, requested: str, job: str, expected: str) -> None:
+    """Swap only real image extensions so dotted names never collapse onto each other."""
+    assert resolve_output_path(requested, str(tmp_path), "graph", job=job) == (tmp_path / expected).resolve()
+
+
+def test_absolute_output_path_ignores_unused_output_dir(tmp_path: Path) -> None:
+    """Do not validate an output_dir that an absolute output_path never uses."""
+    stale_output_dir = tmp_path / "not-a-directory"
+    stale_output_dir.write_text("content", encoding="utf-8")
+    target = tmp_path / "out.png"
+
+    assert resolve_output_path(str(target), str(stale_output_dir), "graph") == target.resolve()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+def test_published_artifacts_get_regular_file_permissions(tmp_path: Path) -> None:
+    """Create staging files through the umask and keep an existing artifact's mode on replace."""
+    previous_umask = os.umask(0o022)
+    try:
+        staging = reserve_staging_path(tmp_path, ".png")
+    finally:
+        os.umask(previous_umask)
+    assert stat.S_IMODE(staging.stat().st_mode) == 0o644
+    fresh = tmp_path / "fresh.png"
+    publish_artifact(staging, fresh)
+    assert stat.S_IMODE(fresh.stat().st_mode) == 0o644
+
+    existing = tmp_path / "existing.png"
+    existing.write_bytes(b"old")
+    existing.chmod(0o640)
+    staging = reserve_staging_path(tmp_path, ".png")
+    staging.write_bytes(b"new")
+    publish_artifact(staging, existing)
+    assert existing.read_bytes() == b"new"
+    assert stat.S_IMODE(existing.stat().st_mode) == 0o640
+
+
+def test_worker_exits_without_waiting_for_lingering_source_threads(tmp_path: Path) -> None:
+    """Return as soon as the artifact is written, even if model source leaves threads or atexit hooks."""
+    source = (
+        "import atexit, threading, time\n"
+        "threading.Thread(target=time.sleep, args=(60,)).start()\n"
+        "atexit.register(time.sleep, 60)\n"
+        f"{MODEL_SOURCE}\n"
+    )
+    started = time.monotonic()
+    result = render_model(
+        source=source,
+        input_shape=(1, 1, 2, 2),
+        output_path="lingering.png",
+        output_dir=str(tmp_path),
+        options={"show_neurons": False},
+        timeout_seconds=40,
+    )
+
+    assert time.monotonic() - started < 30
+    assert Path(result["output_path"]).is_file()
+    assert not list(tmp_path.glob(".visualtorch-mcp-*"))
+
+
+def test_late_failure_leaves_existing_artifact_untouched(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the previous file when the job fails after the worker has finished rendering."""
+    runner = importlib.import_module("visualtorch_mcp.runner")
+
+    def reject_result(*_args: object) -> None:
+        message = "result rejected after the render finished"
+        raise RuntimeError(message)
+
+    monkeypatch.setattr(runner, "_parse_worker_result", reject_result)
+    existing = tmp_path / "architecture.png"
+    existing.write_bytes(b"previous artifact")
+
+    with pytest.raises(RuntimeError, match="result rejected"):
+        render_model(
+            source=MODEL_SOURCE,
+            input_shape=(1, 1, 2, 2),
+            output_path=str(existing),
+            options={"show_neurons": False},
+            timeout_seconds=30,
+        )
+
+    assert existing.read_bytes() == b"previous artifact"
+    assert not list(tmp_path.glob(".visualtorch-mcp-*"))
+
+
+def test_worker_ignores_modules_in_server_working_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start the worker outside the host's cwd so local files cannot shadow installed packages."""
+    host_cwd = tmp_path / "host-cwd"
+    host_cwd.mkdir()
+    for module in ("json", "inspect", "visualtorch"):
+        (host_cwd / f"{module}.py").write_text("raise RuntimeError('shadowed module imported')\n", encoding="utf-8")
+    monkeypatch.chdir(host_cwd)
+
+    result = render_model(
+        source=MODEL_SOURCE,
+        input_shape=(1, 1, 2, 2),
+        output_path="shadow-free.png",
+        output_dir=str(tmp_path),
+        options={"show_neurons": False},
+        timeout_seconds=30,
+    )
+
+    assert Path(result["output_path"]).is_file()
+
+
+def test_source_cannot_exit_the_worker_silently(tmp_path: Path) -> None:
+    """Report sys.exit() from model source instead of an empty, invalid protocol response."""
+    with pytest.raises(RuntimeError, match=r"(?s)SystemExit\(0\).*sys\.exit\(\)"):
+        render_model(
+            source=f"{MODEL_SOURCE}\nimport sys\nsys.exit(0)",
+            input_shape=(1, 1, 2, 2),
+            output_dir=str(tmp_path),
+            timeout_seconds=30,
+        )
+
+
+def test_source_sees_clean_argv(tmp_path: Path) -> None:
+    """Hide the worker's payload argument from module-level argument parsing in model source."""
+    result = render_model(
+        source=f"import argparse\nargparse.ArgumentParser().parse_args()\n{MODEL_SOURCE}",
+        input_shape=(1, 1, 2, 2),
+        output_path="argparse.png",
+        output_dir=str(tmp_path),
+        options={"show_neurons": False},
+        timeout_seconds=30,
+    )
+
+    assert Path(result["output_path"]).is_file()
+
+
+def test_animation_controls_use_defaults_for_null_and_round_to_gif_resolution() -> None:
+    """Drop null animation controls so defaults apply, and round GIF delays to 10 ms steps."""
+    prepared = _prepare_animation_options(
+        {
+            "frame_duration": None,
+            "final_hold_duration": 25,
+            "loop": None,
+            "fade_in_duration": None,
+            "fade_in_steps": None,
+            "show_input": False,
+        },
+    )
+    assert prepared == {"final_hold_duration": 30, "show_input": False}
+    # APNG and WebP store exact milliseconds, so their delays are left as requested.
+    assert _prepare_animation_options({"frame_duration": 333}, ".apng")["frame_duration"] == 333
+    assert _prepare_animation_options({"frame_duration": 333}, ".webp")["frame_duration"] == 333
+    assert _prepare_animation_options({"frame_duration": 333})["frame_duration"] == 330
+    assert _prepare_animation_options({"frame_duration": 655345})["frame_duration"] == 655350
+
+
+def test_animate_model_accepts_null_animation_controls(tmp_path: Path) -> None:
+    """Render with VisualTorch's defaults when a client sends null animation controls."""
+    result = animate_model(
+        source=MODEL_SOURCE,
+        input_shape=(1, 1, 2, 2),
+        output_path="null-controls.gif",
+        output_dir=str(tmp_path),
+        options={"show_neurons": False, "frame_duration": None, "final_hold_duration": None, "loop": None},
+        timeout_seconds=30,
+    )
+
+    assert result["durations_ms"][-1] == 1500
+    assert result["loop"] is True
+    with Image.open(result["output_path"]) as artifact:
+        assert artifact.info["loop"] == 0
+
+
+def test_reference_for_one_style_keeps_render_page() -> None:
+    """Keep the render() API page when filtering documentation links to one style."""
+    reference = docs_manifest("layered")
+
+    assert "- Render\n" in reference
+    assert "- Flow View\n" in reference
+    assert "- Graph View\n" not in reference
+
+
+def test_stop_worker_gives_up_on_an_unkillable_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bound every wait when a worker cannot be reaped, so timeouts and cancellations still return."""
+    runner = importlib.import_module("visualtorch_mcp.runner")
+    monkeypatch.setattr(runner, "_terminate_process_tree", lambda _process: None)
+    timeouts: list[float | None] = []
+
+    class Stream:
+        closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class StuckProcess:
+        args = ("worker",)
+        stdout = Stream()
+
+        def communicate(self, timeout: float | None = None) -> None:
+            timeouts.append(timeout)
+            raise subprocess.TimeoutExpired(self.args, timeout or 0)
+
+        def kill(self) -> None:
+            return
+
+        def wait(self, timeout: float | None = None) -> None:
+            timeouts.append(timeout)
+            raise subprocess.TimeoutExpired(self.args, timeout or 0)
+
+    process = StuckProcess()
+    runner._stop_worker(process)  # noqa: SLF001 - exercise the cleanup primitive directly.
+
+    assert timeouts
+    assert None not in timeouts
+    assert process.stdout.closed is (os.name != "nt")
+
+
+def test_worker_stops_itself_when_server_process_dies(tmp_path: Path) -> None:
+    """Stop an orphaned worker and remove its staging file once the supervising process exits."""
+    fake_server = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        stdin=subprocess.DEVNULL,
+    )
+    output_path = tmp_path / "orphan.png"
+    staging_path = reserve_staging_path(tmp_path, ".png")
+    payload_path = tmp_path / "payload.json"
+    payload_path.write_text(
+        json.dumps(
+            {
+                "job": "render",
+                "source": "import time\ntime.sleep(120)\nmodel = None",
+                "input_shape": [1, 1, 2, 2],
+                "style": "graph",
+                "output_path": str(output_path),
+                "staging_path": str(staging_path),
+                "parent_pid": fake_server.pid,
+                "timeout_seconds": 600,
+            },
+        ),
+        encoding="utf-8",
+    )
+    worker = subprocess.Popen(  # noqa: S603 - fixed interpreter and module invocation under test.
+        [sys.executable, "-m", "visualtorch_mcp.worker", str(payload_path)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        time.sleep(2)
+        assert worker.poll() is None
+        fake_server.kill()
+        fake_server.wait(timeout=10)
+        _, stderr = worker.communicate(timeout=30)
+    finally:
+        for process in (fake_server, worker):
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+
+    assert worker.returncode != 0
+    assert "MCP server process exited" in stderr
+    assert not staging_path.exists()
+    assert not output_path.exists()
+
+
+def _process_alive(pid: int) -> bool:
+    """Return whether a process exists and has not exited, without signalling it."""
+    if sys.platform == "win32":
+        import ctypes  # noqa: PLC0415 - Windows-only helper.
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(0x00100000, False, pid)  # noqa: FBT003 - Win32 BOOL argument.
+        if not handle:
+            return False
+        try:
+            return kernel32.WaitForSingleObject(handle, 0) == 0x102  # WAIT_TIMEOUT: still running.
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    proc_stat = Path(f"/proc/{pid}/stat")
+    if proc_stat.exists():
+        return proc_stat.read_text().rsplit(")", 1)[-1].split()[0] != "Z"
+    return True
+
+
+def _wait_until_gone(pid: int, timeout: float = 15) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _process_alive(pid):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+def test_staging_file_is_no_more_readable_than_the_file_it_replaces(tmp_path: Path) -> None:
+    """Start a replacement's staging file with the existing artifact's private mode."""
+    existing = tmp_path / "private.png"
+    existing.write_bytes(b"old")
+    existing.chmod(0o600)
+    previous_umask = os.umask(0o022)
+    try:
+        staging = reserve_staging_path(tmp_path, ".png", replaces=existing)
+    finally:
+        os.umask(previous_umask)
+
+    assert stat.S_IMODE(staging.stat().st_mode) == 0o600
+
+
+def test_cancelled_call_has_no_side_effects_after_it_returns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finish cancellation only once the job thread is done, so a late publish cannot follow it."""
+    pytest.importorskip("mcp")
+    server = importlib.import_module("visualtorch_mcp.server")
+    runner = importlib.import_module("visualtorch_mcp.runner")
+    real_publish = runner.publish_artifact
+    publishing = threading.Event()
+    release = threading.Event()
+
+    def slow_publish(staging_path: Path, output_path: Path) -> None:
+        publishing.set()
+        release.wait(30)
+        real_publish(staging_path, output_path)
+
+    monkeypatch.setattr(runner, "publish_artifact", slow_publish)
+    output_path = tmp_path / "raced.png"
+    output_path.write_bytes(b"previous artifact")
+
+    async def cancel_while_publishing() -> None:
+        task = asyncio.create_task(
+            server.visualize_model(
+                source=MODEL_SOURCE,
+                input_shape=[1, 1, 2, 2],
+                output_path=str(output_path),
+                options={"show_neurons": False},
+                timeout_seconds=30,
+            ),
+        )
+        for _ in range(600):
+            if publishing.is_set():
+                break
+            await asyncio.sleep(0.05)
+        else:
+            release.set()
+            pytest.fail("job never reached publication")
+
+        task.cancel()
+        await asyncio.sleep(0.3)
+        assert not task.done(), "cancellation completed while the job thread was still publishing"
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(cancel_while_publishing())
+    settled = output_path.read_bytes()
+    time.sleep(0.5)
+    assert output_path.read_bytes() == settled
+    assert not list(tmp_path.glob(".visualtorch-mcp-*"))
+
+
+def test_successful_job_stops_daemonic_multiprocessing_children(tmp_path: Path) -> None:
+    """Terminate daemonic children as normal interpreter shutdown would, despite os._exit()."""
+    pid_file = tmp_path / "child.pid"
+    source = (
+        "import multiprocessing, time\n"
+        "from pathlib import Path\n"
+        "child = multiprocessing.Process(target=time.sleep, args=(300,), daemon=True)\n"
+        "child.start()\n"
+        f"Path({str(pid_file)!r}).write_text(str(child.pid))\n"
+        f"{MODEL_SOURCE}\n"
+    )
+    render_model(
+        source=source,
+        input_shape=(1, 1, 2, 2),
+        output_path="daemon-child.png",
+        output_dir=str(tmp_path),
+        options={"show_neurons": False},
+        timeout_seconds=60,
+    )
+
+    assert _wait_until_gone(int(pid_file.read_text()))
+
+
+def test_model_source_runs_beside_its_artifact_without_workdir(tmp_path: Path) -> None:
+    """Run model source in the output directory, not in the worker's deleted scratch directory."""
+    source = f"from pathlib import Path\nPath('side-file.txt').write_text(str(Path.cwd()))\n{MODEL_SOURCE}"
+    render_model(
+        source=source,
+        input_shape=(1, 1, 2, 2),
+        output_path="cwd-check.png",
+        output_dir=str(tmp_path),
+        options={"show_neurons": False},
+        timeout_seconds=30,
+    )
+
+    side_file = tmp_path / "side-file.txt"
+    assert side_file.is_file()
+    assert Path(side_file.read_text()).resolve() == tmp_path.resolve()
+
+
+def test_relative_pythonpath_resolves_against_server_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep relative PYTHONPATH entries pointing where they did for the server process."""
+    project = tmp_path / "project"
+    (project / "lib").mkdir(parents=True)
+    (project / "lib" / "helper_model.py").write_text(MODEL_SOURCE + "\n", encoding="utf-8")
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PYTHONPATH", "lib")
+
+    result = render_model(
+        source="from helper_model import model",
+        input_shape=(1, 1, 2, 2),
+        output_path="pythonpath.png",
+        output_dir=str(tmp_path),
+        workdir=str(project),
+        options={"show_neurons": False},
+        timeout_seconds=30,
+    )
+
+    assert Path(result["output_path"]).is_file()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive- and root-relative paths")
+@pytest.mark.parametrize("output_dir", ["C:images", "\\images"])
+def test_partly_anchored_windows_output_dir_is_rejected(tmp_path: Path, output_dir: str) -> None:
+    """Reject Windows paths that would silently resolve against the server's current directory."""
+    with pytest.raises(ValueError, match="plain relative path"):
+        resolve_output_path("a.png", output_dir, "graph", workdir=tmp_path)
+
+
+def test_absolute_output_path_ignores_blank_output_dir(tmp_path: Path) -> None:
+    """Treat a blank output_dir like any other unused output_dir."""
+    target = tmp_path / "out.png"
+
+    assert resolve_output_path(str(target), "   ", "graph") == target.resolve()
+
+
+def test_watchdog_only_deletes_reserved_staging_files(tmp_path: Path) -> None:
+    """Never let an orphaned worker delete an output path or another arbitrary file."""
+    worker = importlib.import_module("visualtorch_mcp.worker")
+    output_path = tmp_path / "out.png"
+    staging_path = tmp_path / ".visualtorch-mcp-0123456789abcdef.png"
+
+    cleanup = worker._orphan_cleanup_path  # noqa: SLF001 - exercise the guard directly.
+    assert cleanup({"staging_path": str(staging_path), "output_path": str(output_path)}) == staging_path
+    assert cleanup({"staging_path": str(output_path), "output_path": str(output_path)}) is None
+    assert cleanup({"staging_path": str(tmp_path / "notes.txt"), "output_path": str(output_path)}) is None
+    assert cleanup({"output_path": str(output_path)}) is None
+
+
+def test_parent_monitor_reports_an_already_exited_parent() -> None:
+    """Treat a server that exited before the worker started as gone, on every platform."""
+    worker = importlib.import_module("visualtorch_mcp.worker")
+    exited = subprocess.Popen([sys.executable, "-c", "pass"], stdin=subprocess.DEVNULL)
+    exited.wait(timeout=30)
+    pid = exited.pid
+    # Drop Popen's process handle too, so on Windows no handle keeps the exited process around.
+    del exited
+    gc.collect()
+
+    assert worker._parent_monitor(pid)() is False  # noqa: SLF001 - exercise the monitor directly.
+
+
+def test_direct_worker_with_staging_path_still_publishes(tmp_path: Path) -> None:
+    """Publish the artifact itself when a direct caller did not ask the server to publish it."""
+    output_path = tmp_path / "direct.png"
+    staging_path = reserve_staging_path(tmp_path, ".png")
+    payload_path = tmp_path / "payload.json"
+    payload_path.write_text(
+        json.dumps(
+            {
+                "job": "render",
+                "source": MODEL_SOURCE,
+                "input_shape": [1, 1, 2, 2],
+                "style": "graph",
+                "output_path": str(output_path),
+                "staging_path": str(staging_path),
+                "options": {"show_neurons": False},
+            },
+        ),
+        encoding="utf-8",
+    )
+    completed = subprocess.run(  # noqa: S603 - fixed interpreter and module invocation under test.
+        [sys.executable, "-m", "visualtorch_mcp.worker", str(payload_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert output_path.is_file()
+    assert not staging_path.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX sessions and process groups")
+def test_server_crash_stops_worker_and_its_descendants(tmp_path: Path) -> None:
+    """SIGKILL a real server mid-render; its worker and the worker's children must go too."""
+    pid_file = tmp_path / "pids"
+    model_source = (
+        "import os, subprocess, time\n"
+        "from pathlib import Path\n"
+        "child = subprocess.Popen(['sleep', '300'])\n"
+        f"Path({str(pid_file)!r}).write_text(f'{{os.getpid()}} {{child.pid}}')\n"
+        "time.sleep(300)\n"
+        "model = None\n"
+    )
+    server_code = (
+        "from visualtorch_mcp.runner import render_model\n"
+        f"render_model(source={model_source!r}, input_shape=[1, 4], output_path='crash.png', "
+        f"output_dir={str(tmp_path)!r}, timeout_seconds=600)\n"
+    )
+    server = subprocess.Popen(  # noqa: S603 - fixed interpreter running test-built code.
+        [sys.executable, "-c", server_code],
+        stdin=subprocess.DEVNULL,
+    )
+    try:
+        for _ in range(600):
+            if pid_file.exists() and pid_file.read_text().strip():
+                break
+            time.sleep(0.1)
+        else:
+            pytest.fail("worker never started model source")
+        worker_pid, grandchild_pid = map(int, pid_file.read_text().split())
+        assert list(tmp_path.glob(".visualtorch-mcp-*"))
+    finally:
+        server.kill()
+        server.wait(timeout=10)
+
+    assert _wait_until_gone(worker_pid)
+    assert _wait_until_gone(grandchild_pid)
+    assert not list(tmp_path.glob(".visualtorch-mcp-*"))
