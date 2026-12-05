@@ -6,8 +6,11 @@ import importlib
 import inspect
 import json
 import os
+import signal
+import subprocess
 import sys
-import tempfile
+import threading
+import time
 import traceback
 from contextlib import suppress
 from pathlib import Path
@@ -15,16 +18,26 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from PIL import Image, ImageFont
 
-from visualtorch_mcp.api_reference import ANIMATION_OUTPUT_FORMATS
+from visualtorch_mcp._files import is_staging_path, publish_artifact, reserve_staging_path
+from visualtorch_mcp.api_reference import ANIMATION_OUTPUT_FORMATS, MAX_FRAME_DURATION_MS, MIN_FRAME_DURATION_MS
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 JobKind = Literal["render", "animate"]
 
+_SOURCE_FILENAME = "<visualtorch-model>"
+_ANIMATION_CONTROLS = ("frame_duration", "final_hold_duration", "loop", "fade_in_duration", "fade_in_steps")
+_DURATION_CONTROLS = ("frame_duration", "final_hold_duration")
+# The server normally stops a late worker itself and reports the timeout. The worker's own
+# deadline only takes over when the server has died or stopped supervising it.
+_WATCHDOG_GRACE_SECONDS = 10
+_WATCHDOG_INTERVAL_SECONDS = 0.5
+_WATCHDOG_EXIT_CODE = 3
 
-def main() -> None:
-    """Execute the JSON job payload passed on the command line."""
+
+def main() -> int:
+    """Execute the JSON job payload passed on the command line and return an exit status."""
     protocol_fd = os.dup(sys.stdout.fileno())
     try:
         # Redirect the OS-level stdout descriptor, not just Python's sys.stdout. This also
@@ -32,15 +45,176 @@ def main() -> None:
         sys.stdout.flush()
         os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
         payload = _load_payload(sys.argv)
+        # Model source must not see the worker's own arguments (a module-level argparse call
+        # would reject the payload path).
+        sys.argv = [_SOURCE_FILENAME]
+        _start_watchdog(payload)
         result = _run_from_payload(payload)
-    except Exception as exc:
-        print(f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}", file=sys.stderr)
+    except BaseException as exc:  # noqa: BLE001 - also report SystemExit/KeyboardInterrupt raised by model source.
+        print(_describe_failure(exc), file=sys.stderr)
         os.close(protocol_fd)
-        raise SystemExit(1) from exc
+        return 1
 
     with os.fdopen(protocol_fd, "w", encoding="utf-8") as protocol_stdout:
         json.dump(result, protocol_stdout)
         protocol_stdout.write("\n")
+    return 0
+
+
+def _describe_failure(exc: BaseException) -> str:
+    """Format a job failure, explaining exits that model source triggered itself."""
+    detail = f"{type(exc).__name__}: {exc}"
+    if isinstance(exc, SystemExit):
+        detail = (
+            f"The job raised SystemExit({exc.code!r}) and stopped before the render finished; model "
+            "source must not call sys.exit() or exit()."
+        )
+    return f"{detail}\n{traceback.format_exc()}"
+
+
+def _exit_now(status: int) -> None:
+    """Flush diagnostics and exit without running interpreter shutdown.
+
+    Non-daemon threads or atexit hooks left behind by model source would otherwise keep the
+    worker alive after its result was written, until the server reported a timeout.
+    """
+    _stop_daemonic_children()
+    for stream in (sys.stdout, sys.stderr):
+        with suppress(Exception):
+            stream.flush()
+    os._exit(status)
+
+
+def _stop_daemonic_children() -> None:
+    """Terminate daemonic multiprocessing children, as interpreter shutdown would have.
+
+    ``os._exit`` skips the multiprocessing exit handler, so without this every successful job
+    whose model source started a daemonic ``multiprocessing.Process`` would leave it running.
+    """
+    multiprocessing = sys.modules.get("multiprocessing")
+    if multiprocessing is None:
+        return
+    with suppress(Exception):
+        children = [child for child in multiprocessing.active_children() if child.daemon]
+        for child in children:
+            child.terminate()
+        for child in children:
+            child.join(timeout=1)
+
+
+def _start_watchdog(payload: dict[str, Any]) -> None:
+    """Stop this worker if the server process dies or the job outlives its deadline.
+
+    The worker runs in its own session or process group so the server can stop its whole tree.
+    That also means a host that kills the server's process group does not reach the worker, so
+    without this a worker whose server crashed would keep rendering with no timeout.
+    """
+    parent_pid = payload.get("parent_pid")
+    timeout_seconds = payload.get("timeout_seconds")
+    parent_alive: Callable[[], bool] | None = None
+    if isinstance(parent_pid, int) and not isinstance(parent_pid, bool):
+        parent_alive = _parent_monitor(parent_pid)
+    deadline: float | None = None
+    if isinstance(timeout_seconds, int | float) and not isinstance(timeout_seconds, bool):
+        deadline = time.monotonic() + timeout_seconds + _WATCHDOG_GRACE_SECONDS
+    if parent_alive is None and deadline is None:
+        return  # A direct invocation without a supervising server.
+    staging_path = _orphan_cleanup_path(payload)
+
+    def watch() -> None:
+        while True:
+            time.sleep(_WATCHDOG_INTERVAL_SECONDS)
+            if parent_alive is not None and not parent_alive():
+                _abort_orphaned_worker("the MCP server process exited", staging_path)
+            if deadline is not None and time.monotonic() >= deadline:
+                _abort_orphaned_worker(f"the job exceeded its {timeout_seconds}-second timeout", staging_path)
+
+    threading.Thread(target=watch, name="visualtorch-mcp-watchdog", daemon=True).start()
+
+
+def _orphan_cleanup_path(payload: dict[str, Any]) -> Path | None:
+    """Return the staging file an orphaned worker may delete, if the payload names a safe one.
+
+    The watchdog starts before the payload's paths are validated, so it only ever deletes a
+    file named like a reserved staging file that is not the job's output path.
+    """
+    staging_path = payload.get("staging_path")
+    output_path = payload.get("output_path")
+    if not isinstance(staging_path, str) or not staging_path.strip():
+        return None
+    candidate = Path(staging_path).expanduser()
+    if not is_staging_path(candidate):
+        return None
+    if isinstance(output_path, str):
+        try:
+            if candidate.resolve() == Path(output_path).expanduser().resolve():
+                return None
+        except (OSError, RuntimeError):
+            return None
+    return candidate
+
+
+def _parent_monitor(parent_pid: int) -> Callable[[], bool]:
+    """Return a cheap check that the process which started this worker is still running."""
+    if sys.platform == "win32":
+        import ctypes  # noqa: PLC0415 - Windows-only dependency.
+        from ctypes import wintypes  # noqa: PLC0415 - Windows-only dependency.
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        synchronize = 0x00100000
+        wait_object_0 = 0
+        # Holding the handle pins this exact process, so a reused process ID cannot fool the check.
+        handle = kernel32.OpenProcess(synchronize, False, parent_pid)  # noqa: FBT003 - Win32 BOOL argument.
+        if not handle:
+            error_invalid_parameter = 87
+            if ctypes.get_last_error() == error_invalid_parameter:
+                return lambda: False  # No such process: the server exited before we started.
+            return lambda: True  # Cannot observe the parent; the deadline still applies.
+        return lambda: kernel32.WaitForSingleObject(handle, 0) != wait_object_0
+
+    if os.getppid() == parent_pid:
+        # A POSIX child is re-parented (to init or a subreaper) as soon as its parent exits.
+        return lambda: os.getppid() == parent_pid
+
+    def parent_exists() -> bool:
+        try:
+            os.kill(parent_pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    return parent_exists
+
+
+def _abort_orphaned_worker(reason: str, staging_path: Path | None) -> None:
+    """Remove the parent-owned staging file and stop this worker and its descendants."""
+    with suppress(Exception):
+        print(f"VisualTorch worker stopped itself: {reason}.", file=sys.stderr, flush=True)
+    if staging_path is not None:
+        with suppress(OSError):
+            staging_path.unlink(missing_ok=True)
+    if sys.platform == "win32":
+        # Take processes started by model source down too; this also ends the worker itself.
+        with suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(  # noqa: S603 - fixed Windows process-tree cleanup command.
+                ["taskkill", "/T", "/F", "/PID", str(os.getpid())],  # noqa: S607 - platform executable.
+                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+    elif os.getpgrp() == os.getpid():
+        # The server starts the worker as a session leader; take model-spawned processes too.
+        with suppress(OSError):
+            os.killpg(os.getpid(), signal.SIGKILL)
+    _exit_now(_WATCHDOG_EXIT_CODE)
 
 
 def _load_payload(arguments: list[str]) -> dict[str, Any]:
@@ -63,13 +237,11 @@ def _run_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     workdir = payload.get("workdir")
     if workdir:
-        resolved_workdir = Path(workdir).expanduser().resolve()
-        if not resolved_workdir.is_dir():
-            message = f"workdir is not an existing directory: {resolved_workdir}"
-            raise ValueError(message)
-        os.chdir(resolved_workdir)
-        if str(resolved_workdir) not in sys.path:
-            sys.path.insert(0, str(resolved_workdir))
+        _enter_workdir(workdir)
+    elif payload.get("cwd"):
+        # The server starts the worker in a private scratch directory that it deletes afterwards;
+        # model source and the processes it starts run in the directory the server chose instead.
+        os.chdir(Path(payload["cwd"]).expanduser())
 
     source = payload.get("source")
     if not isinstance(source, str) or not source.strip():
@@ -102,7 +274,10 @@ def _run_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
         raise TypeError(message)
     options = _coerce_options(namespace, raw_options)
     if job == "animate":
-        _validate_animation_options(options)
+        options = _prepare_animation_options(options, suffix)
+    # The server publishes its staging file itself, and only once this worker has reported
+    # success. A direct invocation has nobody else to move the artifact into place.
+    server_publishes = payload.get("parent_publishes") is True
     staging_path = _resolve_staging_path(payload.get("staging_path"), output_path, suffix)
     try:
         # Render to a fresh, same-directory staging file. This prevents a pre-existing final
@@ -124,12 +299,24 @@ def _run_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
             raise RuntimeError(message)
 
         metadata = _artifact_metadata(staging_path, job, payload["style"])
-        staging_path.replace(output_path)
+        if not server_publishes:
+            publish_artifact(staging_path, output_path)
         metadata["output_path"] = str(output_path)
-        metadata["bytes"] = output_path.stat().st_size
         return metadata
     finally:
-        staging_path.unlink(missing_ok=True)
+        if not server_publishes:
+            staging_path.unlink(missing_ok=True)
+
+
+def _enter_workdir(workdir: str) -> None:
+    """Make ``workdir`` the current directory and the first import location for model source."""
+    resolved_workdir = Path(workdir).expanduser().resolve()
+    if not resolved_workdir.is_dir():
+        message = f"workdir is not an existing directory: {resolved_workdir}"
+        raise ValueError(message)
+    os.chdir(resolved_workdir)
+    if str(resolved_workdir) not in sys.path:
+        sys.path.insert(0, str(resolved_workdir))
 
 
 # Backward-compatible internal name used by existing unit tests and integrations.
@@ -140,7 +327,7 @@ def _render_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _execute_source(source: str) -> dict[str, Any]:
     namespace: dict[str, Any] = {"__name__": "__visualtorch_user_model__"}
-    exec(compile(source, "<visualtorch-model>", "exec"), namespace)  # noqa: S102 - intentional model execution.
+    exec(compile(source, _SOURCE_FILENAME, "exec"), namespace)  # noqa: S102 - intentional model execution.
     return namespace
 
 
@@ -174,7 +361,8 @@ def _artifact_metadata(output_path: Path, job: JobKind, style: str) -> dict[str,
     if job == "render":
         expected_format, media_type = "PNG", "image/png"
     else:
-        expected_format, media_type = ANIMATION_OUTPUT_FORMATS[output_path.suffix.lower()]
+        output_format = ANIMATION_OUTPUT_FORMATS[output_path.suffix.lower()]
+        expected_format, media_type = output_format.pillow_format, output_format.media_type
     try:
         with Image.open(output_path) as artifact:
             artifact.verify()
@@ -204,8 +392,8 @@ def _artifact_metadata(output_path: Path, job: JobKind, style: str) -> dict[str,
                     {
                         "frame_count": frame_count,
                         "durations_ms": durations,
-                        # APNG and WebP store 0 for forever. A play-once GIF carries no loop
-                        # extension at all, so a missing value means False.
+                        # Every format stores 0 for forever. APNG and WebP store 1 for a single
+                        # play; a play-once GIF has no NETSCAPE extension, so a missing value is False.
                         "loop": artifact.info.get("loop") == 0,
                     },
                 )
@@ -234,13 +422,7 @@ def _resolve_staging_path(value: object, output_path: Path, suffix: str) -> Path
             raise ValueError(message)
         return staging_path
 
-    descriptor, name = tempfile.mkstemp(
-        prefix=".visualtorch-mcp-",
-        suffix=suffix,
-        dir=output_path.parent,
-    )
-    os.close(descriptor)
-    return Path(name)
+    return reserve_staging_path(output_path.parent, suffix)
 
 
 def _legacy_render_function(style: str) -> Callable[..., object]:
@@ -368,20 +550,48 @@ def _coerce_font(value: object) -> object:
         raise ValueError(message) from exc
 
 
+def _prepare_animation_options(options: dict[str, Any], suffix: str = ".gif") -> dict[str, Any]:
+    """Return options with null animation controls dropped, validated, and quantized for `suffix`.
+
+    A null control selects VisualTorch's default instead of reaching Pillow as ``None``. Frame
+    delays are rounded to the nearest delay the output format can store: 10 ms for GIF, which
+    Pillow would otherwise truncate, and exact milliseconds for APNG and WebP.
+    """
+    prepared = {name: value for name, value in options.items() if not (name in _ANIMATION_CONTROLS and value is None)}
+    _validate_animation_options(prepared)
+    resolution = ANIMATION_OUTPUT_FORMATS[suffix].delay_resolution_ms
+    for name in _DURATION_CONTROLS:
+        if name in prepared:
+            prepared[name] = (prepared[name] + resolution // 2) // resolution * resolution
+    return prepared
+
+
 def _validate_animation_options(options: dict[str, Any]) -> None:
     """Validate the shared JSON animation controls before calling VisualTorch."""
-    bounds = (
-        ("frame_duration", 1, "a positive integer number of milliseconds"),
-        ("final_hold_duration", 1, "a positive integer number of milliseconds"),
+    for name in _DURATION_CONTROLS:
+        value = options.get(name)
+        if value is not None and (
+            not isinstance(value, int)
+            or isinstance(value, bool)
+            or not MIN_FRAME_DURATION_MS <= value <= MAX_FRAME_DURATION_MS
+        ):
+            message = (
+                f"{name} must be an integer number of milliseconds between {MIN_FRAME_DURATION_MS} and "
+                f"{MAX_FRAME_DURATION_MS}: viewers slow shorter frame delays down to about 100 ms, "
+                "and GIF cannot store longer ones."
+            )
+            raise ValueError(message)
+    fade_bounds = (
         ("fade_in_duration", 0, "a non-negative integer number of milliseconds"),
         ("fade_in_steps", 1, "a positive integer number of frames"),
     )
-    for name, minimum, expected in bounds:
+    for name, minimum, expected in fade_bounds:
         value = options.get(name)
         if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < minimum):
             message = f"{name} must be {expected}."
             raise ValueError(message)
-    if "loop" in options and not isinstance(options["loop"], bool):
+    loop = options.get("loop")
+    if loop is not None and not isinstance(loop, bool):
         message = "loop must be a boolean."
         raise TypeError(message)
 
@@ -448,4 +658,4 @@ def _restore_tuples(value: object) -> object:
 
 
 if __name__ == "__main__":
-    main()
+    _exit_now(main())

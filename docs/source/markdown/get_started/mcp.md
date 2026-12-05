@@ -98,7 +98,12 @@ limited to 256 colors and flattens translucency. Set its animation timing inside
 - `fade_in_steps`: how many interpolated frames one fade is drawn over (default `5`), each
   lasting about `fade_in_duration / fade_in_steps` but never under 20ms (a shorter fade uses
   fewer steps); and
-- `loop`: whether the animation repeats (default `true`).
+- `loop`: whether the animation repeats forever (default `true`); `false` plays it once.
+
+`frame_duration` and `final_hold_duration` must be between `20` and `655350`: viewers slow shorter
+delays down to about 100 ms, and GIF cannot store longer ones. GIF stores frame delays in 10 ms
+steps, so GIF durations are rounded to the nearest 10 ms. Passing `null` for any of these controls
+selects its default.
 
 ### `visualtorch_capabilities`
 
@@ -121,9 +126,9 @@ filters the links to one style.
 | `style`            | string               | no       | `graph`, `flow`, or `lenet`; defaults to `graph`.                                      |
 | `model_expression` | string               | no       | Expression evaluated after `source`; defaults to `model`.                              |
 | `output_path`      | string               | no       | Output filename or path. Relative paths are resolved below `output_dir`.               |
-| `output_dir`       | string               | no       | Base directory for generated output.                                                   |
+| `output_dir`       | string               | no       | Base directory for output; defaults to `~/visualtorch_outputs`.                        |
 | `options`          | object               | no       | Style-specific VisualTorch options advertised by capabilities.                         |
-| `workdir`          | string               | no       | Existing working directory made available to imports in `source`.                      |
+| `workdir`          | string               | no       | Existing absolute directory made available to imports in `source`.                     |
 | `timeout_seconds`  | integer              | no       | Worker timeout in seconds; defaults to `120` and must be between `1` and `600`.        |
 
 Use a flat array for one model input:
@@ -166,11 +171,25 @@ validates.
 
 ## Output paths and metadata
 
-If `output_path` is omitted, the server creates a unique filename below `output_dir` (or its
-default output directory). The server normalizes static output names to `.png`. Animation output
-names keep a `.gif`, `.apng`, or `.webp` suffix, and any other suffix, `.png` included, becomes
-`.gif`. It creates missing parent directories, rejects relative paths that escape
-`output_dir`, and validates paths before launching the worker.
+If `output_path` is omitted, the server creates a unique filename below `output_dir`. Without
+`output_dir`, output goes to `visualtorch_outputs` in the user's home directory. Relative paths never
+depend on the directory the MCP host started the server in, since hosts choose it themselves and it
+is often read-only:
+
+- a relative `output_path` is resolved below `output_dir`;
+- a relative `output_dir` is resolved below `workdir` when one is given, and below
+  `~/visualtorch_outputs` otherwise;
+- `workdir` must be an absolute path (a leading `~` is expanded); and
+- Windows drive-relative (`C:images`) and root-relative (`\images`) paths are rejected.
+
+Model source runs in `workdir` when one is given, and otherwise in the output file's directory.
+
+Static outputs always end in `.png`. Animations keep a `.gif`, `.apng`, or `.webp` extension, and
+any other name, `.png` included, ends in `.gif`. An existing image extension is replaced
+(`diagram.jpg` becomes `diagram.png`), while any other dotted name keeps its dots (`resnet-1.5`
+becomes `resnet-1.5.png`). The server creates missing parent directories, rejects relative paths
+that escape `output_dir`, and validates paths before launching the worker. The new file replaces an
+existing one only after the render has succeeded, and it keeps the existing file's permissions.
 
 A successful tool result is structured data containing at least:
 
@@ -242,7 +261,8 @@ Requests are validated before a worker starts. Invalid styles, shapes, path trav
 directories, options, and timeouts produce actionable MCP tool errors. Model import, evaluation,
 tracing, and rendering happen in a separate subprocess with a timeout; a failed render therefore
 does not terminate the long-running MCP server. Each tool call returns only after its output file
-has been written and inspected for metadata.
+has been written and inspected for metadata. If the MCP server itself exits while a render is
+running, the worker notices and stops on its own.
 
 ## Security: trusted source only
 
