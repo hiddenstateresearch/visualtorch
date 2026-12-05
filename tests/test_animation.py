@@ -12,7 +12,7 @@ from collections.abc import Callable
 
 import pytest
 import torch
-from PIL import Image, ImageChops, ImageSequence, ImageStat
+from PIL import Image, ImageChops, ImageStat
 from torch import nn
 from visualtorch import animate
 from visualtorch._animation import animate_frames
@@ -124,6 +124,17 @@ def _non_background_pixel_count(img: Image.Image, background_fill: str = "white"
     """Count pixels differing from `background_fill`, as a proxy for "how much has been drawn"."""
     bg = Image.new("RGB", (1, 1), background_fill).getpixel((0, 0))
     return sum(1 for pixel in img.convert("RGB").getdata() if pixel != bg)
+
+
+def _saved_durations(path: object) -> list[int]:
+    """Read back every frame's display duration from a saved animation, in any supported format."""
+    durations = []
+    with Image.open(path) as saved:
+        for index in range(getattr(saved, "n_frames", 1)):
+            saved.seek(index)
+            saved.load()  # WebP only reports a frame's duration once that frame is decoded.
+            durations.append(int(saved.info["duration"]))
+    return durations
 
 
 def _difference_from(img: Image.Image, reference: Image.Image) -> int:
@@ -282,10 +293,10 @@ def test_frame_durations_and_loop_forever(style: str, sequential_model: nn.Modul
         loop=True,
     )
 
+    durations = _saved_durations(out_path)
+    assert durations[:-1] == [250] * (len(durations) - 1)
+    assert durations[-1] == 900
     with Image.open(out_path) as saved:
-        durations = [frame.info["duration"] for frame in ImageSequence.Iterator(saved)]
-        assert durations[:-1] == [250] * (len(durations) - 1)
-        assert durations[-1] == 900
         assert saved.info.get("loop") == 0  # PIL's convention for "loop forever"
 
 
@@ -457,16 +468,21 @@ def test_fade_in_frame_durations_round_trip(style: str, sequential_model: nn.Mod
             expected_durations += [_FADE_DURATION // _FADE_STEPS] * _FADE_STEPS
         expected_durations.append(700 if index == len(plain) - 1 else 200)
 
-    with Image.open(out_path) as saved:
-        assert [frame.info["duration"] for frame in ImageSequence.Iterator(saved)] == expected_durations
+    assert _saved_durations(out_path) == expected_durations
 
 
-def test_fade_in_step_duration_floors_at_browser_minimum(
+@pytest.mark.parametrize(("fade_in_duration", "expected_steps"), [(5, 1), (60, 3)])
+def test_fade_in_steps_never_last_under_20ms(
+    fade_in_duration: int,
+    expected_steps: int,
     sequential_model: nn.Module,
     tmp_path: object,
 ) -> None:
-    """A fade too short for 20ms steps uses fewer steps, so browsers don't slow it to 100ms each."""
-    out_path = tmp_path / "tiny-fade.gif"
+    """A fade too short for 5 steps of 20ms uses fewer, so browsers don't slow each one to 100ms.
+
+    60ms gets 3 steps of 20ms; 5ms, too short for even one, gets a single 20ms step.
+    """
+    out_path = tmp_path / "short-fade.gif"
     animate(
         sequential_model,
         (1, 3, 8, 8),
@@ -474,21 +490,12 @@ def test_fade_in_step_duration_floors_at_browser_minimum(
         to_file=str(out_path),
         frame_duration=100,
         final_hold_duration=100,
-        fade_in_duration=5,
+        fade_in_duration=fade_in_duration,
         fade_in_steps=5,
     )
-    plain = animate(sequential_model, (1, 3, 8, 8), style="flow")
-    with Image.open(out_path) as saved:
-        durations = [frame.info["duration"] for frame in ImageSequence.Iterator(saved)]
+    durations = _saved_durations(out_path)
     assert set(durations) == {20, 100}
-    assert len(durations) == len(plain) * 2 - 1  # A single 20ms step per transition.
-
-
-def test_fade_in_steps_shrink_to_keep_every_step_at_least_20ms(sequential_model: nn.Module) -> None:
-    """60ms split 5 ways would give 12ms steps, so the fade is drawn over 3 steps of 20ms."""
-    plain = animate(sequential_model, (1, 3, 8, 8), style="flow")
-    faded = animate(sequential_model, (1, 3, 8, 8), style="flow", fade_in_duration=60, fade_in_steps=5)
-    assert len(faded) == len(plain) + (len(plain) - 1) * 3
+    assert durations.count(20) == (durations.count(100) - 1) * expected_steps
 
 
 def test_fade_in_gif_steps_keep_the_full_duration(sequential_model: nn.Module, tmp_path: object) -> None:
@@ -504,8 +511,7 @@ def test_fade_in_gif_steps_keep_the_full_duration(sequential_model: nn.Module, t
         fade_in_duration=300,
         fade_in_steps=7,
     )
-    with Image.open(out_path) as saved:
-        durations = [frame.info["duration"] for frame in ImageSequence.Iterator(saved)]
+    durations = _saved_durations(out_path)
     fade = durations[1:8]
     assert durations[8] == 200
     assert sum(fade) == 300
@@ -562,13 +568,16 @@ def test_animate_rejects_invalid_fade_options(kwargs: dict, sequential_model: nn
 
 
 @pytest.mark.parametrize("style", _STYLES)
-def test_to_file_png_writes_animated_png_that_keeps_alpha(
+@pytest.mark.parametrize(("filename", "image_format"), [("reveal.png", "PNG"), ("reveal.webp", "WEBP")])
+def test_to_file_writes_animation_that_keeps_alpha(
     style: str,
+    filename: str,
+    image_format: str,
     sequential_model: nn.Module,
     tmp_path: object,
 ) -> None:
-    """A `.png` path writes an APNG: every frame, exact timing, and alpha GIF would flatten."""
-    out_path = tmp_path / "reveal.png"
+    """`.png` (APNG) and `.webp` keep every frame, exact timing, and the alpha GIF would flatten."""
+    out_path = tmp_path / filename
     plain = animate(sequential_model, (1, 3, 8, 8), style=style)
     result = animate(
         sequential_model,
@@ -582,41 +591,13 @@ def test_to_file_png_writes_animated_png_that_keeps_alpha(
 
     assert result is None
     with Image.open(out_path) as saved:
-        assert saved.format == "PNG"
+        assert saved.format == image_format
         assert saved.mode == "RGBA"
         assert saved.n_frames == len(plain)
-        # GIF would flatten this to an opaque near-white; APNG keeps the background transparent.
-        assert saved.convert("RGBA").getpixel((0, 0))[3] == 0
-        durations = []
-        for index in range(saved.n_frames):
-            saved.seek(index)
-            durations.append(saved.info["duration"])
-
-    assert [int(duration) for duration in durations] == [200] * (len(plain) - 1) + [700]
-
-
-def test_to_file_webp_writes_animated_webp(sequential_model: nn.Module, tmp_path: object) -> None:
-    """A `.webp` path writes an animated WebP with every frame and its timing."""
-    out_path = tmp_path / "reveal.webp"
-    plain = animate(sequential_model, (1, 3, 8, 8), style="flow")
-    animate(
-        sequential_model,
-        (1, 3, 8, 8),
-        style="flow",
-        to_file=str(out_path),
-        frame_duration=200,
-        final_hold_duration=700,
-    )
-    with Image.open(out_path) as saved:
-        assert saved.format == "WEBP"
-        assert saved.n_frames == len(plain)
         assert saved.info.get("loop") == 0
-        durations = []
-        for index in range(saved.n_frames):
-            saved.seek(index)
-            saved.load()  # WebP only reports a frame's duration once that frame is decoded.
-            durations.append(saved.info["duration"])
-    assert durations == [200] * (len(plain) - 1) + [700]
+        # GIF would flatten this to an opaque near-white; both keep the background transparent.
+        assert saved.convert("RGBA").getpixel((0, 0))[3] == 0
+    assert _saved_durations(out_path) == [200] * (len(plain) - 1) + [700]
 
 
 @pytest.mark.parametrize("filename", ["reveal.mp4", "reveal.jpg", "reveal.gif.bak", "reveal"])

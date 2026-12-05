@@ -333,15 +333,16 @@ def animate(
             before the GIF loops, default 1500), `loop` (if True, the default, the GIF loops
             forever; if False, it plays once), `fade_in_duration` (milliseconds spent fading each
             newly revealed column in, default 0 - columns appear instantly), and `fade_in_steps`
-            (how many interpolated frames make up one fade, default 5).
+            (how many interpolated frames make up one fade, default 5 and at least 1; steps never
+            last under 20ms, since browsers slow shorter delays to 100ms, so a fade too short for
+            that uses fewer steps).
 
     Returns:
         list[Image.Image] | None: A list of frames (one per column, in reveal order, plus any
         fade frames) if `to_file` is None, else `None` - the animation is written to `to_file`
         instead, as a GIF for a `.gif` path, an animated PNG for a `.png`/`.apng` one, or an
-        animated WebP for a `.webp` one. Animated
-        PNG keeps full color and alpha, where GIF quantizes to 256 colors and flattens
-        translucency; any other extension raises ValueError.
+        animated WebP for a `.webp` one. Animated PNG keeps full color and alpha, where GIF
+        quantizes to 256 colors and flattens translucency; any other extension raises ValueError.
     """
     if style not in _ANIMATE_REGISTRY:
         supported = ", ".join(sorted(_ANIMATE_REGISTRY))

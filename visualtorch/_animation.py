@@ -11,6 +11,7 @@ this module knows nothing about Box/Circle/ColumnLayout/etc.
 # SPDX-License-Identifier: MIT
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import reduce
 from pathlib import Path
 
@@ -21,20 +22,31 @@ from PIL import Image, ImageChops
 # would need shorter steps use fewer of them instead.
 _MIN_FADE_STEP_MS = 20
 
-# A GIF stores frame delays in whole centiseconds (Pillow truncates the rest), so GIF fade steps
-# are computed in this unit to keep their sum equal to `fade_in_duration`.
-_GIF_DELAY_UNIT_MS = 10
-
 # Maps a pixel-difference channel to a hard 0/255 "changed" mask.
 _CHANGED_MASK_LUT = [0] + [255] * 255
 
-# Extensions Pillow can actually animate, mapped to the format to save as. A static-only target
-# (`.jpg`, `.bmp`, ...) would otherwise write just the first frame and look like a successful run.
+
+@dataclass(frozen=True)
+class _AnimationFormat:
+    """How one animated container is written."""
+
+    pillow_format: str
+    # Granularity of the container's frame delays; Pillow truncates anything finer.
+    delay_unit_ms: int
+    # The `loop` value that plays the animation exactly once, or None to omit `loop` entirely.
+    play_once_loop: int | None
+
+
+# Extensions Pillow can actually animate. A static-only target (`.jpg`, `.bmp`, ...) would otherwise
+# write just the first frame and look like a successful run.
+_APNG = _AnimationFormat("PNG", delay_unit_ms=1, play_once_loop=1)  # APNG's num_plays counts plays.
 _ANIMATION_FORMATS = {
-    ".gif": "GIF",
-    ".png": "PNG",  # With save_all set, Pillow writes an APNG - an animated PNG.
-    ".apng": "PNG",
-    ".webp": "WEBP",
+    # A GIF stores whole centiseconds, and its NETSCAPE loop count counts *repeats* (browsers play
+    # loop=1 twice), so a play-once GIF must leave that extension out.
+    ".gif": _AnimationFormat("GIF", delay_unit_ms=10, play_once_loop=None),
+    ".png": _APNG,  # With save_all set, Pillow writes an APNG - an animated PNG.
+    ".apng": _APNG,
+    ".webp": _AnimationFormat("WEBP", delay_unit_ms=1, play_once_loop=1),  # Counts plays, like APNG.
 }
 
 
@@ -52,7 +64,7 @@ def animate_frames(
 
     Args:
         render_frame: Given `reveal_up_to` (a column index, inclusive), render and return that
-            frame's full-canvas image. Called once per column, in increasing order.
+            frame's full-canvas RGBA image. Called once per column, in increasing order.
         n_columns: Total number of (already-filtered) columns in the traced architecture - the
             resulting frame count, before any `fade_in_duration` interpolation adds frames.
         to_file: Path to write the animation to, with the format picked by its extension: `.gif`
@@ -65,11 +77,11 @@ def animate_frames(
             last.
         final_hold_duration: Display duration in milliseconds for the last (fully revealed) frame,
             so the completed diagram holds on screen before the animation loops.
-        loop: Whether the animation should loop forever (`loop=0` to PIL) or play once (`loop=1`).
-        fade_in_duration: Milliseconds spent fading each newly revealed column in, split evenly
-            across `fade_in_steps` interpolated frames. 0 (the default) reveals every column
-            instantly, with no interpolated frames. The first column is always drawn immediately:
-            there is no earlier frame to fade it in from.
+        loop: Whether the animation loops forever or plays once.
+        fade_in_duration: Milliseconds spent fading each newly revealed column in, across up to
+            `fade_in_steps` interpolated frames. 0 (the default) reveals every column instantly,
+            with no interpolated frames. The first column is always drawn immediately: there is no
+            earlier frame to fade it in from.
         fade_in_steps: How many interpolated frames make up one fade (at least 1). Each one is
             displayed for about `fade_in_duration / fade_in_steps` milliseconds. Steps never get
             shorter than 20ms, since browsers slow shorter frame delays down to 100ms: a fade too
@@ -86,7 +98,7 @@ def animate_frames(
         raise ValueError(error_msg)
     # Validated before rendering anything, so a bad destination fails fast instead of after a
     # full trace of the model.
-    image_format = _animation_format(to_file) if to_file is not None else None
+    output_format = _animation_format(to_file) if to_file is not None else None
     if n_columns < 1:
         if to_file is None:
             return []
@@ -97,33 +109,26 @@ def animate_frames(
     durations = [frame_duration] * (n_columns - 1) + [final_hold_duration]
 
     if fade_in_duration:
-        delay_unit_ms = _GIF_DELAY_UNIT_MS if image_format == "GIF" else 1
+        delay_unit_ms = output_format.delay_unit_ms if output_format else 1
         step_durations = _fade_step_durations(fade_in_duration, fade_in_steps, delay_unit_ms)
         frames, durations = _with_fade_in(frames, durations, step_durations)
 
-    if to_file is not None:
-        save_options: dict[str, object] = {}
-        # APNG's num_plays and WebP's loop count both count total plays, so 1 plays once. A GIF's
-        # NETSCAPE loop count instead counts *repeats* (browsers would play loop=1 twice), so a
-        # play-once GIF must leave that extension out entirely.
-        if loop:
-            save_options["loop"] = 0
-        elif image_format != "GIF":
-            save_options["loop"] = 1
-        frames[0].save(
-            to_file,
-            format=image_format,
-            save_all=True,
-            append_images=frames[1:],
-            duration=durations,
-            **save_options,
-        )
-        return None
-    return frames
+    if to_file is None or output_format is None:
+        return frames
+    loop_value = 0 if loop else output_format.play_once_loop
+    frames[0].save(
+        to_file,
+        format=output_format.pillow_format,
+        save_all=True,
+        append_images=frames[1:],
+        duration=durations,
+        **({} if loop_value is None else {"loop": loop_value}),
+    )
+    return None
 
 
-def _animation_format(to_file: str) -> str:
-    """Map an animation output path to the Pillow format to write, rejecting static-only ones."""
+def _animation_format(to_file: str) -> _AnimationFormat:
+    """Map an animation output path to the container to write, rejecting static-only ones."""
     suffix = Path(to_file).suffix.lower()
     if suffix in _ANIMATION_FORMATS:
         return _ANIMATION_FORMATS[suffix]
@@ -140,14 +145,15 @@ def _animation_format(to_file: str) -> str:
 def _fade_step_durations(fade_in_duration: int, fade_in_steps: int, delay_unit_ms: int) -> list[int]:
     """Split one fade into per-step delays that a browser plays at their stated speed.
 
-    The step count is lowered until each step lasts at least `_MIN_FADE_STEP_MS`. The delays are
-    whole multiples of `delay_unit_ms` (a GIF's centisecond) whose sum stays as close to
-    `fade_in_duration` as that unit allows, with the remainder spread across the steps instead of
-    being truncated away from each one.
+    The step count is lowered until each step lasts at least `_MIN_FADE_STEP_MS`, and a fade too
+    short for even one such step gets exactly one. The delays are whole multiples of
+    `delay_unit_ms` (a GIF's centisecond) whose sum stays as close to `fade_in_duration` as that
+    unit allows, with the remainder spread across the steps instead of truncated from each one.
     """
-    steps = max(1, min(fade_in_steps, fade_in_duration // _MIN_FADE_STEP_MS))
-    min_units = -(-_MIN_FADE_STEP_MS // delay_unit_ms)
-    total_units = max(round(fade_in_duration / delay_unit_ms), steps * min_units)
+    steps = min(fade_in_steps, fade_in_duration // _MIN_FADE_STEP_MS)
+    if steps < 1:
+        return [_MIN_FADE_STEP_MS]
+    total_units = round(fade_in_duration / delay_unit_ms)
     return [(total_units * (step + 1) // steps - total_units * step // steps) * delay_unit_ms for step in range(steps)]
 
 
@@ -159,44 +165,47 @@ def _with_fade_in(
     """Cross-fade every transition, so a newly revealed column fades in instead of popping in.
 
     Blending two consecutive reveal frames fades in only what actually changed between them: an
-    already-revealed pixel is drawn identically in both frames, so it comes out of the blend
-    unchanged, while the newly revealed column (and any connector drawn towards it) travels from
-    the background color to fully drawn. No per-style knowledge of what a frame contains is
-    needed - the blend is a whole-canvas operation.
+    already-revealed pixel is drawn identically in both frames, so it stays unchanged, while the
+    newly revealed column (and any connector drawn towards it) travels from the background to
+    fully drawn. No per-style knowledge of what a frame contains is needed.
 
     Interpolated frames go *before* the frame they lead into, so a column still holds for its own
     `frame_duration` once it has finished fading in. `frames[0]` is kept as-is and never faded:
     there is no earlier frame to interpolate from.
     """
-    if len(frames) < 2:
-        return frames, durations
-
-    fade_in_steps = len(step_durations)
+    alphas = [step / (len(step_durations) + 1) for step in range(1, len(step_durations) + 1)]
     blended_frames = [frames[0]]
     blended_durations = [durations[0]]
 
     for previous, current, duration in zip(frames[:-1], frames[1:], durations[1:], strict=True):
-        for step, step_duration in enumerate(step_durations, start=1):
-            blended_frames.append(_cross_fade(previous, current, step / (fade_in_steps + 1)))
-            blended_durations.append(step_duration)
+        blended_frames += _cross_fades(previous, current, alphas)
+        blended_durations += step_durations
         blended_frames.append(current)
         blended_durations.append(duration)
 
     return blended_frames, blended_durations
 
 
-def _cross_fade(previous: Image.Image, current: Image.Image, alpha: float) -> Image.Image:
-    """Interpolate `alpha` of the way from `previous` to `current`, with correct transparency.
+def _cross_fades(previous: Image.Image, current: Image.Image, alphas: list[float]) -> list[Image.Image]:
+    """Interpolate each of `alphas` of the way from RGBA `previous` to `current`.
 
     `Image.blend` mixes RGBA channels straight, so the color hidden under a fully transparent
     background pixel (often white) would bleed into a column fading in over it as a pale halo.
-    RGBA frames are therefore blended premultiplied ("RGBa"), where a transparent pixel carries no
-    color at all. Only pixels that differ between the two frames take the blend, so everything
-    already revealed stays byte-for-byte identical despite premultiplication rounding.
+    The frames are therefore blended premultiplied ("RGBa"), where a transparent pixel carries no
+    color at all. Only the pixels that differ between the two frames are blended, inside their
+    bounding box, so everything already revealed stays byte-for-byte identical and each step
+    touches only the newly revealed region rather than the whole canvas.
     """
-    if previous.mode != "RGBA":
-        return Image.blend(previous, current, alpha)
-
     changed = reduce(ImageChops.lighter, ImageChops.difference(previous, current).split()).point(_CHANGED_MASK_LUT)
-    blended = Image.blend(previous.convert("RGBa"), current.convert("RGBa"), alpha).convert("RGBA")
-    return Image.composite(blended, previous, changed)
+    box = changed.getbbox()
+    if box is None:
+        return [previous.copy() for _ in alphas]
+
+    mask = changed.crop(box)
+    start, end = previous.crop(box).convert("RGBa"), current.crop(box).convert("RGBa")
+    faded = []
+    for alpha in alphas:
+        frame = previous.copy()
+        frame.paste(Image.blend(start, end, alpha).convert("RGBA"), box[:2], mask)
+        faded.append(frame)
+    return faded

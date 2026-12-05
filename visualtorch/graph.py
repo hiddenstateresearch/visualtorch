@@ -569,9 +569,7 @@ def _graph_view_animate(
             in, split across `fade_in_steps` interpolated frames. Defaults to 0 - every column
             appears instantly, with no interpolated frames.
         fade_in_steps (int, optional): How many interpolated frames make up one fade. Defaults to
-            5, and must be at least 1. Each is displayed for about `fade_in_duration / fade_in_steps`
-            milliseconds, but never under 20ms (browsers slow shorter delays to 100ms): a fade too
-            short for that uses fewer steps.
+            5, and must be at least 1. A fade too short for 20ms steps uses fewer; see `animate()`.
 
     Note:
         GIF output does not support full alpha transparency - a translucent `background_fill` is
