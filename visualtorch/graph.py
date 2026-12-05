@@ -518,10 +518,10 @@ def _graph_view_animate(
             model with multiple input tensors of different kinds - a tuple of per-tensor dtypes,
             e.g. `(torch.long, None)`.
         to_file (str, optional): Path to write the animation to. The format comes from the
-            extension: `.gif` for a GIF, or `.png`/`.apng` for an animated PNG, which keeps full
-            color and alpha where GIF quantizes to 256 colors and flattens translucency. Any
-            other extension raises ValueError. Unlike `graph_view()`, providing None returns the
-            frame list instead of writing a file.
+            extension: `.gif` for a GIF, `.png`/`.apng` for an animated PNG, which keeps full
+            color and alpha where GIF quantizes to 256 colors and flattens translucency, or
+            `.webp` for an animated WebP. Any other extension raises ValueError. Unlike
+            `graph_view()`, providing None returns the frame list instead of writing a file.
         color_map (dict, optional): Dict defining fill and outline for each layer by class type. Will fallback
             to default values for not specified classes.
         palette (str, optional): Named color palette used as the fallback for any layer type not
@@ -569,8 +569,9 @@ def _graph_view_animate(
             in, split across `fade_in_steps` interpolated frames. Defaults to 0 - every column
             appears instantly, with no interpolated frames.
         fade_in_steps (int, optional): How many interpolated frames make up one fade. Defaults to
-            5; each is displayed for `fade_in_duration / fade_in_steps` milliseconds, floored at
-            10ms - the shortest delay a GIF can express.
+            5, and must be at least 1. Each is displayed for about `fade_in_duration / fade_in_steps`
+            milliseconds, but never under 20ms (browsers slow shorter delays to 100ms): a fade too
+            short for that uses fewer steps.
 
     Note:
         GIF output does not support full alpha transparency - a translucent `background_fill` is

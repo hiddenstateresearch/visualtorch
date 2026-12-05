@@ -192,12 +192,13 @@ def _artifact_metadata(output_path: Path, job: JobKind, style: str) -> dict[str,
                 for frame_index in range(frame_count):
                     artifact.seek(frame_index)
                     durations.append(artifact.info.get("duration"))
+                # A play-once GIF carries no loop extension at all, so a missing value means False.
                 raw_loop = artifact.info.get("loop")
                 metadata.update(
                     {
                         "frame_count": frame_count,
                         "durations_ms": durations,
-                        "loop": None if raw_loop is None else raw_loop == 0,
+                        "loop": raw_loop == 0,
                     },
                 )
             return metadata

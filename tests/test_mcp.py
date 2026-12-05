@@ -306,7 +306,7 @@ def test_animate_model_worker_forwards_fade_in_options(tmp_path: Path, style: st
         )
 
     instant = animate_to("instant", {})
-    faded = animate_to("faded", {"fade_in_duration": 40, "fade_in_steps": 4})
+    faded = animate_to("faded", {"fade_in_duration": 80, "fade_in_steps": 4})
     assert faded["frame_count"] == instant["frame_count"] + (instant["frame_count"] - 1) * 4
 
 

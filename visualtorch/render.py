@@ -338,7 +338,8 @@ def animate(
     Returns:
         list[Image.Image] | None: A list of frames (one per column, in reveal order, plus any
         fade frames) if `to_file` is None, else `None` - the animation is written to `to_file`
-        instead, as a GIF for a `.gif` path or an animated PNG for a `.png`/`.apng` one. Animated
+        instead, as a GIF for a `.gif` path, an animated PNG for a `.png`/`.apng` one, or an
+        animated WebP for a `.webp` one. Animated
         PNG keeps full color and alpha, where GIF quantizes to 256 colors and flattens
         translucency; any other extension raises ValueError.
     """

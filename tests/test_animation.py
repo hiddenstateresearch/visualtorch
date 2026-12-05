@@ -15,6 +15,7 @@ import torch
 from PIL import Image, ImageChops, ImageSequence, ImageStat
 from torch import nn
 from visualtorch import animate
+from visualtorch._animation import animate_frames
 from visualtorch.backend import extract_architecture
 
 # graph_view/flow_view/lenet_view are deprecated in favor of render() - importing the private
@@ -290,9 +291,22 @@ def test_frame_durations_and_loop_forever(style: str, sequential_model: nn.Modul
 
 @pytest.mark.parametrize("style", _STYLES)
 def test_loop_false_plays_once(style: str, sequential_model: nn.Module, tmp_path: object) -> None:
-    """`loop=False` writes a GIF that plays once instead of looping forever."""
+    """`loop=False` writes a GIF with no loop extension, the only way a GIF plays exactly once.
+
+    A NETSCAPE loop count of 1 means "repeat once", which browsers play twice.
+    """
     out_path = tmp_path / "out.gif"
     animate(sequential_model, (1, 3, 8, 8), style=style, to_file=str(out_path), loop=False)
+    assert b"NETSCAPE2.0" not in out_path.read_bytes()
+    with Image.open(out_path) as saved:
+        assert "loop" not in saved.info
+
+
+@pytest.mark.parametrize("filename", ["out.png", "out.webp"])
+def test_loop_false_plays_once_for_apng_and_webp(filename: str, sequential_model: nn.Module, tmp_path: object) -> None:
+    """APNG and WebP count total plays rather than repeats, so `loop=False` writes a count of 1."""
+    out_path = tmp_path / filename
+    animate(sequential_model, (1, 3, 8, 8), style="flow", to_file=str(out_path), loop=False)
     with Image.open(out_path) as saved:
         assert saved.info.get("loop") == 1
 
@@ -447,11 +461,11 @@ def test_fade_in_frame_durations_round_trip(style: str, sequential_model: nn.Mod
         assert [frame.info["duration"] for frame in ImageSequence.Iterator(saved)] == expected_durations
 
 
-def test_fade_in_step_duration_floors_at_gif_granularity(
+def test_fade_in_step_duration_floors_at_browser_minimum(
     sequential_model: nn.Module,
     tmp_path: object,
 ) -> None:
-    """A fade shorter than 10ms per step still writes delays a GIF can actually store."""
+    """A fade too short for 20ms steps uses fewer steps, so browsers don't slow it to 100ms each."""
     out_path = tmp_path / "tiny-fade.gif"
     animate(
         sequential_model,
@@ -463,9 +477,74 @@ def test_fade_in_step_duration_floors_at_gif_granularity(
         fade_in_duration=5,
         fade_in_steps=5,
     )
+    plain = animate(sequential_model, (1, 3, 8, 8), style="flow")
     with Image.open(out_path) as saved:
         durations = [frame.info["duration"] for frame in ImageSequence.Iterator(saved)]
-    assert set(durations) == {10, 100}
+    assert set(durations) == {20, 100}
+    assert len(durations) == len(plain) * 2 - 1  # A single 20ms step per transition.
+
+
+def test_fade_in_steps_shrink_to_keep_every_step_at_least_20ms(sequential_model: nn.Module) -> None:
+    """60ms split 5 ways would give 12ms steps, so the fade is drawn over 3 steps of 20ms."""
+    plain = animate(sequential_model, (1, 3, 8, 8), style="flow")
+    faded = animate(sequential_model, (1, 3, 8, 8), style="flow", fade_in_duration=60, fade_in_steps=5)
+    assert len(faded) == len(plain) + (len(plain) - 1) * 3
+
+
+def test_fade_in_gif_steps_keep_the_full_duration(sequential_model: nn.Module, tmp_path: object) -> None:
+    """300ms over 7 steps can't split evenly into centiseconds; the remainder is spread, not lost."""
+    out_path = tmp_path / "uneven.gif"
+    animate(
+        sequential_model,
+        (1, 3, 8, 8),
+        style="flow",
+        to_file=str(out_path),
+        frame_duration=200,
+        final_hold_duration=700,
+        fade_in_duration=300,
+        fade_in_steps=7,
+    )
+    with Image.open(out_path) as saved:
+        durations = [frame.info["duration"] for frame in ImageSequence.Iterator(saved)]
+    fade = durations[1:8]
+    assert durations[8] == 200
+    assert sum(fade) == 300
+    assert set(fade) == {40, 50}
+
+
+def test_fade_in_over_transparent_background_has_no_halo() -> None:
+    """A column fading in over a transparent background keeps its own color, not the background's."""
+    column = (10, 120, 200, 255)
+    background = (255, 255, 255, 0)
+
+    def render_frame(reveal_up_to: int) -> Image.Image:
+        frame = Image.new("RGBA", (4, 4), background)
+        if reveal_up_to:
+            frame.paste(column, (0, 0, 2, 4))
+        return frame
+
+    frames = animate_frames(render_frame, 2, None, 100, 100, loop=True, fade_in_duration=40, fade_in_steps=1)
+    assert frames is not None
+    mid_fade = frames[1]
+    red, green, blue, alpha = mid_fade.getpixel((0, 0))
+    assert 0 < alpha < 255
+    assert abs(red - column[0]) <= 2
+    assert abs(green - column[1]) <= 2
+    assert abs(blue - column[2]) <= 2
+    # The untouched half stays exactly the transparent background.
+    assert mid_fade.getpixel((3, 3)) == background
+
+
+@pytest.mark.parametrize("fade_in_duration", [0, 300])
+def test_animate_frames_with_no_columns(fade_in_duration: int, tmp_path: object) -> None:
+    """Zero columns returns an empty frame list, and refuses clearly to write an empty file."""
+
+    def render_frame(_: int) -> Image.Image:
+        raise AssertionError
+
+    assert animate_frames(render_frame, 0, None, 100, 100, loop=True, fade_in_duration=fade_in_duration) == []
+    with pytest.raises(ValueError, match="no columns"):
+        animate_frames(render_frame, 0, str(tmp_path / "x.gif"), 100, 100, loop=True, fade_in_duration=fade_in_duration)
 
 
 @pytest.mark.parametrize(
@@ -473,6 +552,7 @@ def test_fade_in_step_duration_floors_at_gif_granularity(
     [
         {"fade_in_duration": -1},
         {"fade_in_duration": _FADE_DURATION, "fade_in_steps": 0},
+        {"fade_in_steps": 0},
     ],
 )
 def test_animate_rejects_invalid_fade_options(kwargs: dict, sequential_model: nn.Module) -> None:
@@ -513,6 +593,30 @@ def test_to_file_png_writes_animated_png_that_keeps_alpha(
             durations.append(saved.info["duration"])
 
     assert [int(duration) for duration in durations] == [200] * (len(plain) - 1) + [700]
+
+
+def test_to_file_webp_writes_animated_webp(sequential_model: nn.Module, tmp_path: object) -> None:
+    """A `.webp` path writes an animated WebP with every frame and its timing."""
+    out_path = tmp_path / "reveal.webp"
+    plain = animate(sequential_model, (1, 3, 8, 8), style="flow")
+    animate(
+        sequential_model,
+        (1, 3, 8, 8),
+        style="flow",
+        to_file=str(out_path),
+        frame_duration=200,
+        final_hold_duration=700,
+    )
+    with Image.open(out_path) as saved:
+        assert saved.format == "WEBP"
+        assert saved.n_frames == len(plain)
+        assert saved.info.get("loop") == 0
+        durations = []
+        for index in range(saved.n_frames):
+            saved.seek(index)
+            saved.load()  # WebP only reports a frame's duration once that frame is decoded.
+            durations.append(saved.info["duration"])
+    assert durations == [200] * (len(plain) - 1) + [700]
 
 
 @pytest.mark.parametrize("filename", ["reveal.mp4", "reveal.jpg", "reveal.gif.bak", "reveal"])

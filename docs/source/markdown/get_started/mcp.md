@@ -94,7 +94,8 @@ model and output parameters. Set its animation timing inside `options`:
 - `fade_in_duration`: milliseconds of cross-fade on each newly revealed column, instead of
   popping it in (default `0`, no fade);
 - `fade_in_steps`: how many interpolated frames one fade is drawn over (default `5`), each
-  lasting `fade_in_duration / fade_in_steps`; and
+  lasting about `fade_in_duration / fade_in_steps` but never under 20ms (a shorter fade uses
+  fewer steps); and
 - `loop`: whether the GIF repeats (default `true`).
 
 ### `visualtorch_capabilities`

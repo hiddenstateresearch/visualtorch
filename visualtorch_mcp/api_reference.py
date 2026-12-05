@@ -232,7 +232,9 @@ ANIMATION_OPTIONS: dict[str, dict[str, object]] = {
         "default": 5,
         "minimum": 1,
         "unit": "frames per fade",
-        "description": "Interpolated frames per fade; each lasts fade_in_duration / fade_in_steps.",
+        "description": (
+            "Interpolated frames per fade; each lasts about fade_in_duration / fade_in_steps, never under 20ms."
+        ),
     },
 }
 
