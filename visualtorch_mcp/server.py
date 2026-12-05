@@ -23,8 +23,9 @@ if TYPE_CHECKING:
 SERVER_INSTRUCTIONS = """
 VisualTorch MCP renders architecture diagrams from trusted local Python source.
 
-Use visualize_model for a static PNG and animate_model for an animated GIF. The source argument
-is executed as Python in a child process and must define the model or a model factory referenced by
+Use visualize_model for a static PNG and animate_model for an animated GIF. For full color and
+alpha, end animate_model's output_path in .apng or .webp instead. The source argument is executed
+as Python in a child process and must define the model or a model factory referenced by
 model_expression. This process boundary is not a security sandbox: source inherits the local user's
 filesystem, environment, and network permissions. Never submit source you do not trust.
 
@@ -101,7 +102,7 @@ async def animate_model(
     workdir: str | None = None,
     timeout_seconds: TimeoutSeconds = 120,
 ) -> dict[str, object]:
-    """Render a trusted PyTorch model source as an animated VisualTorch GIF.
+    """Render a trusted PyTorch model source as an animated VisualTorch GIF, APNG, or WebP.
 
     The model-source and input-shape contract matches visualize_model. Put animation controls in
     options: frame_duration and final_hold_duration are milliseconds, fade_in_duration is
@@ -111,7 +112,9 @@ async def animate_model(
 
     This tool executes source code with the current user's permissions. It is process-separated
     for reliability, not sandboxed for security, so only provide source you trust. The returned
-    object describes the GIF written to disk; it does not embed the animation bytes.
+    object describes the animation written to disk; it does not embed the animation bytes.
+    The format follows the output_path suffix: .gif (the default), .apng, or .webp. APNG and WebP
+    keep full color and alpha, where GIF is limited to 256 colors and flattens translucency.
     """
     return await _run_cancellable_job(
         run_animation,

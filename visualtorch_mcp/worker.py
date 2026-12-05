@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from PIL import Image, ImageFont
 
+from visualtorch_mcp.api_reference import ANIMATION_OUTPUT_FORMATS
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -85,9 +87,10 @@ def _run_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     output_path = Path(payload["output_path"]).expanduser().resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    expected_suffix = ".png" if job == "render" else ".gif"
-    if output_path.suffix.lower() != expected_suffix:
-        message = f"{job} output_path must end with {expected_suffix}."
+    suffix = output_path.suffix.lower()
+    allowed_suffixes = [".png"] if job == "render" else list(ANIMATION_OUTPUT_FORMATS)
+    if suffix not in allowed_suffixes:
+        message = f"{job} output_path must end with {' or '.join(allowed_suffixes)}."
         raise ValueError(message)
     if output_path.exists() and output_path.is_dir():
         message = f"output_path points to a directory: {output_path}"
@@ -100,7 +103,7 @@ def _run_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
     options = _coerce_options(namespace, raw_options)
     if job == "animate":
         _validate_animation_options(options)
-    staging_path = _resolve_staging_path(payload.get("staging_path"), output_path, expected_suffix)
+    staging_path = _resolve_staging_path(payload.get("staging_path"), output_path, suffix)
     try:
         # Render to a fresh, same-directory staging file. This prevents a pre-existing final
         # artifact from being reported as a successful new job and preserves it if rendering fails.
@@ -168,7 +171,10 @@ def _call_visualtorch(
 
 def _artifact_metadata(output_path: Path, job: JobKind, style: str) -> dict[str, Any]:
     """Read the produced artifact back to verify it and report client-neutral metadata."""
-    expected_format = "PNG" if job == "render" else "GIF"
+    if job == "render":
+        expected_format, media_type = "PNG", "image/png"
+    else:
+        expected_format, media_type = ANIMATION_OUTPUT_FORMATS[output_path.suffix.lower()]
     try:
         with Image.open(output_path) as artifact:
             artifact.verify()
@@ -180,7 +186,7 @@ def _artifact_metadata(output_path: Path, job: JobKind, style: str) -> dict[str,
                 "output_path": str(output_path),
                 "kind": "image" if job == "render" else "animation",
                 "style": style,
-                "media_type": "image/png" if job == "render" else "image/gif",
+                "media_type": media_type,
                 "width": artifact.width,
                 "height": artifact.height,
                 "mode": artifact.mode,
@@ -191,12 +197,15 @@ def _artifact_metadata(output_path: Path, job: JobKind, style: str) -> dict[str,
                 durations: list[int | None] = []
                 for frame_index in range(frame_count):
                     artifact.seek(frame_index)
-                    durations.append(artifact.info.get("duration"))
+                    artifact.load()  # WebP only reports a frame's duration once that frame is decoded.
+                    duration = artifact.info.get("duration")
+                    durations.append(None if duration is None else int(duration))
                 metadata.update(
                     {
                         "frame_count": frame_count,
                         "durations_ms": durations,
-                        # A play-once GIF carries no loop extension, so a missing value means False.
+                        # APNG and WebP store 0 for forever. A play-once GIF carries no loop
+                        # extension at all, so a missing value means False.
                         "loop": artifact.info.get("loop") == 0,
                     },
                 )

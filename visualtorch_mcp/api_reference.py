@@ -200,6 +200,16 @@ OPTION_DESCRIPTIONS = {
     "offset_z": "Depth-axis offset between LeNet-style feature-map planes.",
 }
 
+# Animated containers animate_model can write, keyed by output suffix: (Pillow format, media type).
+# `.png` is deliberately absent: a habitual `.png` name is normalized to the default `.gif`, so an
+# animated PNG has to be asked for explicitly as `.apng`.
+ANIMATION_OUTPUT_FORMATS: dict[str, tuple[str, str]] = {
+    ".gif": ("GIF", "image/gif"),
+    ".apng": ("PNG", "image/apng"),
+    ".webp": ("WEBP", "image/webp"),
+}
+DEFAULT_ANIMATION_SUFFIX = ".gif"
+
 ANIMATION_OPTIONS: dict[str, dict[str, object]] = {
     "frame_duration": {
         "type": "integer",
@@ -364,8 +374,10 @@ def capabilities_manifest(style: str | None = None) -> dict[str, object]:
             },
             "animate_model": {
                 "kind": "animation",
-                "media_type": "image/gif",
-                "default_extension": ".gif",
+                "media_type": ANIMATION_OUTPUT_FORMATS[DEFAULT_ANIMATION_SUFFIX][1],
+                "default_extension": DEFAULT_ANIMATION_SUFFIX,
+                # GIF is the most portable; APNG and WebP keep full color and alpha.
+                "media_types": {suffix: media_type for suffix, (_, media_type) in ANIMATION_OUTPUT_FORMATS.items()},
                 "metadata": [
                     "output_path",
                     "kind",
@@ -383,7 +395,7 @@ def capabilities_manifest(style: str | None = None) -> dict[str, object]:
         },
         "tools": {
             "visualize_model": "Render a static PNG and return file metadata.",
-            "animate_model": "Render an animated GIF and return file metadata.",
+            "animate_model": "Render an animated GIF, APNG, or WebP and return file metadata.",
             "visualtorch_capabilities": "Discover styles, options, palettes, outputs, and safety constraints.",
             "visualtorch_reference": "Get canonical upstream documentation links.",
         },

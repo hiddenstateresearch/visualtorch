@@ -30,7 +30,7 @@ the first. Downstream connections are correct either way. Contributions are welc
 
 ### Animated Reveal
 
-Every style can also render as an animated GIF, revealing the model one layer/column at a time and
+Every style can also render as an animated GIF, APNG, or WebP, revealing the model one layer/column at a time and
 cross-fading each newly revealed column in rather than popping it in, via
 `visualtorch.animate(model, input_shape, style=...)` - see it in action for
 [flow](https://visualtorch.readthedocs.io/en/latest/usage_examples/flow/plot_animated_reveal_flow.html),
@@ -56,7 +56,7 @@ See the [Installation page](https://visualtorch.readthedocs.io/en/latest/markdow
 ## MCP integration
 
 VisualTorch includes an optional, client-neutral stdio MCP server for generating static PNG
-diagrams and animated GIF reveals from PyTorch model source. It exposes capability discovery,
+diagrams and animated GIF, APNG, or WebP reveals from PyTorch model source. It exposes capability discovery,
 structured output metadata, documentation resources, subprocess timeouts, and all three canonical
 styles (`graph`, `flow`, and `lenet`). Install it with `pip install "visualtorch[mcp]"` and see the
 [MCP integration guide](https://visualtorch.readthedocs.io/en/latest/markdown/get_started/mcp.html)

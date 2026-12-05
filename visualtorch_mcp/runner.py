@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal, NoReturn
 if TYPE_CHECKING:
     from threading import Event
 
-from .api_reference import normalize_style_name
+from .api_reference import ANIMATION_OUTPUT_FORMATS, DEFAULT_ANIMATION_SUFFIX, normalize_style_name
 
 DEFAULT_OUTPUT_DIR = Path.cwd() / "visualtorch_outputs"
 MIN_TIMEOUT_SECONDS = 1
@@ -64,8 +64,18 @@ def resolve_output_path(
     *,
     job: JobKind = "render",
 ) -> Path:
-    """Resolve an output path and normalize its suffix for the requested job."""
-    suffix = ".png" if job == "render" else ".gif"
+    """Resolve an output path and normalize its suffix for the requested job.
+
+    A static render is always a `.png`. An animation keeps a `.gif`, `.apng`, or `.webp` suffix
+    and falls back to `.gif` for anything else.
+    """
+    requested_suffix = Path(output_path).suffix.lower() if isinstance(output_path, str) else ""
+    if job == "render":
+        suffix = ".png"
+    elif requested_suffix in ANIMATION_OUTPUT_FORMATS:
+        suffix = requested_suffix
+    else:
+        suffix = DEFAULT_ANIMATION_SUFFIX
     if output_dir is not None and (not isinstance(output_dir, str) or not output_dir.strip()):
         message = "output_dir must be a non-empty path string when provided."
         raise ValueError(message)
@@ -89,8 +99,8 @@ def resolve_output_path(
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         path = base_dir / f"visualtorch_{style}_{stamp}_{uuid.uuid4().hex[:8]}{suffix}"
 
-    # VisualTorch/Pillow infer the file format from the suffix. Always force the format
-    # promised by the tool, rather than silently writing a single frame for a non-GIF path.
+    # VisualTorch/Pillow infer the file format from the suffix. Always force a format the tool
+    # supports, rather than silently writing a single frame for a static-only suffix.
     path = path.with_suffix(suffix).resolve()
     if relative_output and not path.is_relative_to(base_dir):
         message = f"relative output_path must stay within output_dir: {base_dir}"
@@ -144,7 +154,10 @@ def animate_model(
     timeout_seconds: int = 120,
     _cancel_event: Event | None = None,
 ) -> dict[str, Any]:
-    """Animate a PyTorch model to a GIF in an isolated worker process.
+    """Animate a PyTorch model to a GIF, APNG, or WebP in an isolated worker process.
+
+    The container follows the ``output_path`` suffix (``.gif``, ``.apng``, or ``.webp``), and
+    defaults to GIF.
 
     Animation controls such as ``frame_duration``, ``final_hold_duration``, ``loop``,
     ``fade_in_duration``, and ``fade_in_steps`` are supplied through ``options`` together with
