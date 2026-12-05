@@ -310,11 +310,11 @@ def animate(
 
     This is the animated counterpart to `render()`: `style` picks which of the three styles to
     animate, every other parameter matches that style's `GraphStyleOptions`/`FlowStyleOptions`/
-    `LenetStyleOptions`/`CommonOptions` fields (see `render()`'s docstring), plus 3 shared
-    animation-only parameters: `frame_duration`, `final_hold_duration`, and `loop`. Unlike
-    `render()`, kwargs aren't validated via a dataclass here - the underlying implementation
-    functions already have explicit (not `**kwargs`) signatures, so an unrecognized keyword
-    already raises `TypeError` on its own.
+    `LenetStyleOptions`/`CommonOptions` fields (see `render()`'s docstring), plus 5 shared
+    animation-only parameters: `frame_duration`, `final_hold_duration`, `loop`,
+    `fade_in_duration`, and `fade_in_steps`. Unlike `render()`, kwargs aren't validated via a
+    dataclass here - the underlying implementation functions already have explicit (not
+    `**kwargs`) signatures, so an unrecognized keyword already raises `TypeError` on its own.
 
     Args:
         model (torch.nn.Module): A PyTorch model that will be visualized.
@@ -326,16 +326,23 @@ def animate(
             `"flow"` (stacked volumetric/2D boxes connected by funnels), or `"lenet"` (the
             classic LeNet look).
         **kwargs: Style-specific options (see `GraphStyleOptions`/`FlowStyleOptions`/
-            `LenetStyleOptions`/`CommonOptions` for the full per-style list), plus 3 shared
+            `LenetStyleOptions`/`CommonOptions` for the full per-style list), plus 5 shared
             animation-only options: `frame_duration`
             (milliseconds each intermediate frame is displayed, default 600),
             `final_hold_duration` (milliseconds the final, fully-revealed frame is displayed
-            before the GIF loops, default 1500), and `loop` (if True, the default, the GIF loops
-            forever; if False, it plays once).
+            before the GIF loops, default 1500), `loop` (if True, the default, the GIF loops
+            forever; if False, it plays once), `fade_in_duration` (milliseconds spent fading each
+            newly revealed column in, default 0 - columns appear instantly), and `fade_in_steps`
+            (how many interpolated frames make up one fade, default 5 and at least 1; steps never
+            last under 20ms, since browsers slow shorter delays to 100ms, so a fade too short for
+            that uses fewer steps).
 
     Returns:
-        list[Image.Image] | None: A list of frames (one per column, in reveal order) if
-        `to_file` is None, else `None` - the GIF is written to `to_file` instead.
+        list[Image.Image] | None: A list of frames (one per column, in reveal order, plus any
+        fade frames) if `to_file` is None, else `None` - the animation is written to `to_file`
+        instead, as a GIF for a `.gif` path, an animated PNG for a `.png`/`.apng` one, or an
+        animated WebP for a `.webp` one. Animated PNG keeps full color and alpha, where GIF
+        quantizes to 256 colors and flattens translucency; any other extension raises ValueError.
     """
     if style not in _ANIMATE_REGISTRY:
         supported = ", ".join(sorted(_ANIMATE_REGISTRY))

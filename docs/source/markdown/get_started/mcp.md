@@ -86,12 +86,19 @@ Render a static PyTorch architecture diagram as a PNG.
 
 ### `animate_model`
 
-Render an animated GIF that reveals the architecture one column at a time. It accepts the shared
-model and output parameters. Set its animation timing inside `options`:
+Render an animation that reveals the architecture one column at a time. It accepts the shared
+model and output parameters. The `output_path` suffix picks the format: `.gif` (the default),
+`.apng` for an animated PNG, or `.webp`. APNG and WebP keep full color and alpha, where GIF is
+limited to 256 colors and flattens translucency. Set its animation timing inside `options`:
 
 - `frame_duration`: milliseconds for each intermediate frame (default `600`);
-- `final_hold_duration`: milliseconds to hold the completed diagram (default `1500`); and
-- `loop`: whether the GIF repeats (default `true`).
+- `final_hold_duration`: milliseconds to hold the completed diagram (default `1500`);
+- `fade_in_duration`: milliseconds of cross-fade on each newly revealed column, instead of
+  popping it in (default `0`, no fade);
+- `fade_in_steps`: how many interpolated frames one fade is drawn over (default `5`), each
+  lasting about `fade_in_duration / fade_in_steps` but never under 20ms (a shorter fade uses
+  fewer steps); and
+- `loop`: whether the animation repeats (default `true`).
 
 ### `visualtorch_capabilities`
 
@@ -160,23 +167,24 @@ validates.
 ## Output paths and metadata
 
 If `output_path` is omitted, the server creates a unique filename below `output_dir` (or its
-default output directory). The server normalizes static output names to `.png` and animation output
-names to `.gif`. It creates missing parent directories, rejects relative paths that escape
+default output directory). The server normalizes static output names to `.png`. Animation output
+names keep a `.gif`, `.apng`, or `.webp` suffix, and any other suffix, `.png` included, becomes
+`.gif`. It creates missing parent directories, rejects relative paths that escape
 `output_dir`, and validates paths before launching the worker.
 
 A successful tool result is structured data containing at least:
 
-| Field             | Meaning                                               |
-| ----------------- | ----------------------------------------------------- |
-| `output_path`     | Absolute path to the generated file.                  |
-| `kind`            | `image` for a static render or `animation` for a GIF. |
-| `style`           | Canonical style used for the render.                  |
-| `media_type`      | MIME type (`image/png` or `image/gif`).               |
-| `width`, `height` | Pixel dimensions.                                     |
-| `bytes`           | Generated file size.                                  |
+| Field             | Meaning                                                              |
+| ----------------- | -------------------------------------------------------------------- |
+| `output_path`     | Absolute path to the generated file.                                 |
+| `kind`            | `image` for a static render or `animation` for an animation.         |
+| `style`           | Canonical style used for the render.                                 |
+| `media_type`      | MIME type (`image/png`, `image/gif`, `image/apng`, or `image/webp`). |
+| `width`, `height` | Pixel dimensions.                                                    |
+| `bytes`           | Generated file size.                                                 |
 
 Static results also report the Pillow `mode` when available. Animation results additionally report
-`frame_count`, `durations_ms`, and `loop`, read back from the generated GIF. Hosts should use the
+`frame_count`, `durations_ms`, and `loop`, read back from the generated animation. Hosts should use the
 returned metadata instead of inferring format, dimensions, or timing from the request.
 
 ## Resources

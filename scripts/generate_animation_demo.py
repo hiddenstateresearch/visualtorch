@@ -2,9 +2,10 @@
 
 Renders the same colorful sequential CNN used in the "Custom Color" docs example through
 `visualtorch.animate(style="flow")`, at a wide spacing so the classic funnel taper from wide conv
-layers down to the final classifier reads clearly. Run this after any change that affects how
-this specific example renders, then update the README's `<img>` src to the new commit's SHA
-(matching the existing static banner's pinning convention).
+layers down to the final classifier reads clearly. Every column cross-fades in rather than popping
+in, using the Google brand fills with the library's default black outlines. Run this after any
+change that affects how this specific example renders, then update the README's `<img>` src to the
+new commit's SHA (matching the existing static banner's pinning convention).
 
 Note: earlier versions of this script tried branching models (an Inception-style 4-branch block,
 then a ResNet-style residual block) to showcase branch/merge reveal behavior, upscaled afterward
@@ -28,8 +29,13 @@ from torch import nn
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BANNER_DIR = REPO_ROOT / "docs" / "source" / "_static" / "images" / "banners"
 
-_FRAME_DURATION_MS = 400
 _FINAL_HOLD_DURATION_MS = 1500
+# The pre-fade GIF held each column for 400ms. The fade is carved out of that window instead of
+# being added to it - 240ms of cross-fade (6 frames at 40ms) plus a 160ms hold - so the hero keeps
+# both its 6.7s runtime and its cadence, rather than running a third slower.
+_FADE_IN_DURATION_MS = 240
+_FADE_IN_STEPS = 6
+_HOLD_DURATION_MS = 160
 
 
 def main() -> None:
@@ -54,21 +60,33 @@ def main() -> None:
     input_shape = (1, 3, 224, 224)
 
     color_map: dict = defaultdict(dict)
-    color_map[visualtorch.Input]["fill"] = "#D55E00"  # vermillion
-    color_map[nn.Conv2d]["fill"] = "#E69F00"  # orange
-    color_map[nn.ReLU]["fill"] = "#56B4E9"  # sky blue
-    color_map[nn.MaxPool2d]["fill"] = "#CC79A7"  # reddish purple
-    color_map[nn.Flatten]["fill"] = "#009E73"  # bluish green
-    color_map[nn.Linear]["fill"] = "#0072B2"  # blue
-
-    frames = visualtorch.animate(model, input_shape, style="flow", color_map=color_map, scale_xy=1, spacing=40)
-    assert frames is not None  # to_file wasn't passed, so a frame list is always returned
-
-    durations = [_FRAME_DURATION_MS] * (len(frames) - 1) + [_FINAL_HOLD_DURATION_MS]
+    # Google brand fills. Outlines are left unset on purpose, so they keep the library default
+    # (black) that every other render uses.
+    color_map[visualtorch.Input]["fill"] = "#EA4335"  # red - I/O endpoint
+    color_map[nn.Conv2d]["fill"] = "#4285F4"  # blue - compute
+    color_map[nn.ReLU]["fill"] = "#34A853"  # green - activation
+    color_map[nn.MaxPool2d]["fill"] = "#FBBC05"  # yellow - shape reduction
+    color_map[nn.Flatten]["fill"] = "#FBBC05"  # yellow - shape reduction
+    color_map[nn.Linear]["fill"] = "#EA4335"  # red - I/O endpoint
 
     gif_path = BANNER_DIR / "readme-animated-demo.gif"
-    frames[0].save(gif_path, save_all=True, append_images=frames[1:], duration=durations, loop=0)
-    print(gif_path, frames[0].size)
+    # Let animate() write the GIF, so the per-frame delays (fade steps included) come from the
+    # renderer rather than being recomputed here and silently drifting out of sync.
+    visualtorch.animate(
+        model,
+        input_shape,
+        style="flow",
+        to_file=str(gif_path),
+        color_map=color_map,
+        scale_xy=1,
+        spacing=40,
+        frame_duration=_HOLD_DURATION_MS,
+        final_hold_duration=_FINAL_HOLD_DURATION_MS,
+        fade_in_duration=_FADE_IN_DURATION_MS,
+        fade_in_steps=_FADE_IN_STEPS,
+        loop=True,
+    )
+    print(gif_path)
 
 
 if __name__ == "__main__":

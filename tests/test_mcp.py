@@ -56,6 +56,11 @@ def test_capabilities_discovery_is_structured_and_filterable() -> None:
     assert capabilities["palettes"]
     assert capabilities["outputs"]["visualize_model"]["media_type"] == "image/png"
     assert capabilities["outputs"]["animate_model"]["media_type"] == "image/gif"
+    assert capabilities["outputs"]["animate_model"]["media_types"] == {
+        ".gif": "image/gif",
+        ".apng": "image/apng",
+        ".webp": "image/webp",
+    }
     assert {"visualize_model", "animate_model", "visualtorch_capabilities"} <= set(capabilities["tools"])
 
     flow = capabilities_manifest("layered")
@@ -139,6 +144,13 @@ def test_output_path_resolution(tmp_path: Path) -> None:
 
     animated = resolve_output_path("nested/reveal.png", str(tmp_path), "lenet", job="animate")
     assert animated == (tmp_path / "nested" / "reveal.gif").resolve()
+    # Supported animation suffixes are kept, normalized to lowercase. Compare names as strings:
+    # Windows path equality ignores case.
+    for suffix in (".gif", ".apng", ".webp", ".WEBP"):
+        kept = resolve_output_path(f"nested/reveal{suffix}", str(tmp_path), "lenet", job="animate")
+        assert kept.parent == (tmp_path / "nested").resolve()
+        assert kept.name == f"reveal{suffix.lower()}"
+    assert resolve_output_path(None, str(tmp_path), "lenet", job="animate").suffix == ".gif"
 
     (tmp_path / "diagram").mkdir()
     normalized_beside_directory = resolve_output_path("diagram", str(tmp_path), "graph")
@@ -210,6 +222,8 @@ def test_worker_rejects_invalid_json_option_encodings(
     [
         ({"frame_duration": 0}, ValueError, "frame_duration must be a positive integer"),
         ({"final_hold_duration": True}, ValueError, "final_hold_duration must be a positive integer"),
+        ({"fade_in_duration": -1}, ValueError, "fade_in_duration must be a non-negative integer"),
+        ({"fade_in_steps": 0}, ValueError, "fade_in_steps must be a positive integer"),
         ({"loop": 1}, TypeError, "loop must be a boolean"),
     ],
 )
@@ -280,9 +294,56 @@ def test_animate_model_worker_smoke(tmp_path: Path, style: str) -> None:
     assert result["style"] == style
     assert result["media_type"] == "image/gif"
     assert result["frame_count"] >= 1
+    assert result["loop"] is False  # A play-once GIF has no loop extension to read back.
     assert result["width"] > 0
     assert result["height"] > 0
     assert result["bytes"] == output_path.stat().st_size
+
+
+@pytest.mark.parametrize(
+    ("suffix", "media_type"),
+    [(".apng", "image/apng"), (".webp", "image/webp")],
+)
+@pytest.mark.parametrize("loop", [True, False])
+def test_animate_model_worker_writes_apng_and_webp(tmp_path: Path, suffix: str, media_type: str, loop: bool) -> None:
+    """An `.apng` or `.webp` output_path writes that container and reads its metadata back."""
+    result = animate_model(
+        source=MODEL_SOURCE,
+        input_shape=(1, 1, 2, 2),
+        style="flow",
+        output_path=f"reveal{suffix}",
+        output_dir=str(tmp_path),
+        options={"show_input": False, "frame_duration": 200, "final_hold_duration": 700, "loop": loop},
+        timeout_seconds=30,
+    )
+
+    assert Path(result["output_path"]) == (tmp_path / f"reveal{suffix}").resolve()
+    assert result["media_type"] == media_type
+    assert result["durations_ms"] == [200] * (result["frame_count"] - 1) + [700]
+    assert result["loop"] is loop
+
+
+@pytest.mark.parametrize("style", ["graph", "flow", "lenet"])
+def test_animate_model_worker_forwards_fade_in_options(tmp_path: Path, style: str) -> None:
+    """Fade options reach VisualTorch: the same model yields interpolated extra frames."""
+    base_options: dict[str, object] = {"show_input": False, "frame_duration": 10, "final_hold_duration": 10}
+    if style == "graph":
+        base_options["show_neurons"] = False
+
+    def animate_to(name: str, extra: dict[str, object]) -> dict[str, object]:
+        return animate_model(
+            source=MODEL_SOURCE,
+            input_shape=(1, 1, 2, 2),
+            style=style,
+            output_path=f"{name}.gif",
+            output_dir=str(tmp_path),
+            options={**base_options, **extra},
+            timeout_seconds=30,
+        )
+
+    instant = animate_to("instant", {})
+    faded = animate_to("faded", {"fade_in_duration": 80, "fade_in_steps": 4})
+    assert faded["frame_count"] == instant["frame_count"] + (instant["frame_count"] - 1) * 4
 
 
 def test_render_model_keeps_source_stdout_out_of_protocol(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
