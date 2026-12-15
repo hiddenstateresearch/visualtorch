@@ -11,13 +11,13 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
-    from threading import Event
+    from threading import Event, Lock
 
 from ._files import publish_artifact, reserve_staging_path
 from .api_reference import ANIMATION_OUTPUT_FORMATS, DEFAULT_ANIMATION_SUFFIX, normalize_style_name
@@ -216,6 +216,7 @@ def render_model(
     workdir: str | None = None,
     timeout_seconds: int = 120,
     _cancel_event: Event | None = None,
+    _cancel_lock: Lock | None = None,
 ) -> dict[str, Any]:
     """Render a PyTorch model to a PNG in an isolated worker process."""
     return _run_job(
@@ -230,6 +231,7 @@ def render_model(
         workdir=workdir,
         timeout_seconds=timeout_seconds,
         cancel_event=_cancel_event,
+        cancel_lock=_cancel_lock,
     )
 
 
@@ -245,6 +247,7 @@ def animate_model(
     workdir: str | None = None,
     timeout_seconds: int = 120,
     _cancel_event: Event | None = None,
+    _cancel_lock: Lock | None = None,
 ) -> dict[str, Any]:
     """Animate a PyTorch model to a GIF, APNG, or WebP in an isolated worker process.
 
@@ -267,6 +270,7 @@ def animate_model(
         workdir=workdir,
         timeout_seconds=timeout_seconds,
         cancel_event=_cancel_event,
+        cancel_lock=_cancel_lock,
     )
 
 
@@ -283,8 +287,13 @@ def _run_job(
     workdir: str | None,
     timeout_seconds: int,
     cancel_event: Event | None,
+    cancel_lock: Lock | None = None,
 ) -> dict[str, Any]:
-    """Validate and run one render or animation job."""
+    """Validate and run one render or animation job.
+
+    ``cancel_lock`` is the lock the caller holds while it sets ``cancel_event``. The job holds it
+    while it checks for cancellation and publishes, so the two steps cannot be split by a cancel.
+    """
     source = _require_nonempty_string(source, "source")
     model_expression = _require_nonempty_string(model_expression, "model_expression")
     timeout_seconds = _validate_timeout(timeout_seconds)
@@ -339,14 +348,17 @@ def _run_job(
         result = _parse_worker_result(job, completed)
 
         # The worker leaves the verified artifact in staging. Moving it into place only after a
-        # successful, parsed result means a worker that fails late, hangs on exit, or is
-        # cancelled can never replace an existing file while the call reports failure.
-        _raise_if_cancelled(cancel_event)
+        # successful, parsed result means a worker that fails late or hangs on exit can never
+        # replace an existing file while the call reports failure. Checking for cancellation and
+        # publishing under the caller's cancel lock means a cancel either arrives first and keeps
+        # the existing file, or arrives once the job has finished and its artifact is in place.
         artifact_size = staging_path.stat().st_size if staging_path.is_file() else 0
         if artifact_size == 0:
             message = f"VisualTorch {job} reported success without leaving a non-empty artifact."
             raise RuntimeError(message)
-        publish_artifact(staging_path, resolved_output_path)
+        with cancel_lock if cancel_lock is not None else nullcontext():
+            _raise_if_cancelled(cancel_event)
+            publish_artifact(staging_path, resolved_output_path)
     finally:
         # The parent owns cleanup so a force-killed or crashed worker cannot leak a partial file.
         # A descendant that survived the worker may still hold the file open on Windows; leaving
@@ -420,13 +432,13 @@ def _run_worker(
     environment["PYTHONIOENCODING"] = "utf-8"
     python_path = environment.get("PYTHONPATH")
     if python_path:
-        # Python makes relative PYTHONPATH entries absolute against its starting directory. The
-        # worker starts in a private scratch directory, so resolve them against this process's
-        # directory, as they were for the server, to keep both processes importing the same code.
+        # Python makes relative PYTHONPATH entries absolute against its starting directory, and
+        # reads an empty entry (as in a leading or trailing separator) as that directory itself.
+        # The worker starts in a private scratch directory, so resolve every entry against this
+        # process's directory, as it was for the server, to keep both importing the same code.
         environment["PYTHONPATH"] = os.pathsep.join(
             os.path.abspath(entry)  # noqa: PTH100 - keeps the exact string form of each entry.
             for entry in python_path.split(os.pathsep)
-            if entry
         )
     # A file keeps arbitrary user diagnostics from consuming the MCP host's memory, and unlike
     # a pipe it cannot be held open in a way that blocks us by a user-spawned grandchild.

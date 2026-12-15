@@ -139,13 +139,15 @@ async def _run_cancellable_job(
     On cancellation the job thread is told to stop, and the cancellation only completes once that
     thread has finished. Otherwise a job that had already passed its last cancellation check
     could still replace its output file after the caller was told the call was cancelled, and
-    even overwrite the result of a later call to the same path.
+    even overwrite the result of a later call to the same path. The job checks for cancellation
+    and publishes its artifact under ``state_lock``, so a cancel set under the same lock either
+    stops the publication or finds it already done.
     """
     cancel_event = Event()
     finished = Event()
     state_lock = Lock()
     started = False
-    call = partial(function, _cancel_event=cancel_event, **kwargs)
+    call = partial(function, _cancel_event=cancel_event, _cancel_lock=state_lock, **kwargs)
 
     def run() -> dict[str, object]:
         nonlocal started
@@ -159,15 +161,20 @@ async def _run_cancellable_job(
         finally:
             finished.set()
 
+    def request_cancel() -> bool:
+        with state_lock:
+            cancel_event.set()
+            return started
+
     try:
         return await anyio.to_thread.run_sync(run, abandon_on_cancel=True)
     except anyio.get_cancelled_exc_class():
-        with state_lock:
-            cancel_event.set()
-            job_started = started
-        # A job thread that has not started yet will see the event and return without working.
-        if job_started:
-            with anyio.CancelScope(shield=True):
+        # The job may hold the lock while it publishes, so take it in a thread rather than
+        # blocking the event loop.
+        with anyio.CancelScope(shield=True):
+            job_started = await anyio.to_thread.run_sync(request_cancel)
+            # A job thread that has not started yet will see the event and return without working.
+            if job_started:
                 await anyio.to_thread.run_sync(finished.wait)
         raise
 

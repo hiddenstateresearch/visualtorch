@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 STAGING_PREFIX = ".visualtorch-mcp-"
 _STAGING_ATTEMPTS = 100
 _DEFAULT_FILE_MODE = 0o666
+_OWNER_READ_WRITE = stat.S_IRUSR | stat.S_IWUSR
 
 
 def reserve_staging_path(directory: Path, suffix: str, *, replaces: Path | None = None) -> Path:
@@ -24,11 +25,14 @@ def reserve_staging_path(directory: Path, suffix: str, *, replaces: Path | None 
     umask decides its permissions as it would for a file the renderer wrote directly. When the
     staging file will replace an existing file, it starts with that file's (possibly stricter)
     mode, so the new content is never more readable while it is staged than after publication.
+    The owner can always read and write it while it is staged, even when the file it replaces
+    is read-only, because Pillow reopens it for writing and the worker reads it back to verify
+    it. :func:`publish_artifact` then gives it the replaced file's exact mode.
     """
     mode = _DEFAULT_FILE_MODE
     if replaces is not None and os.name != "nt":
         with suppress(OSError):
-            mode = stat.S_IMODE(replaces.stat().st_mode)
+            mode = stat.S_IMODE(replaces.stat().st_mode) | _OWNER_READ_WRITE
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     for _ in range(_STAGING_ATTEMPTS):
         candidate = directory / f"{STAGING_PREFIX}{secrets.token_hex(8)}{suffix}"

@@ -1304,3 +1304,143 @@ def test_server_crash_stops_worker_and_its_descendants(tmp_path: Path) -> None:
     assert _wait_until_gone(worker_pid)
     assert _wait_until_gone(grandchild_pid)
     assert not list(tmp_path.glob(".visualtorch-mcp-*"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+@pytest.mark.parametrize("existing_mode", [0o444, 0o200])
+def test_rerendering_over_a_file_without_owner_read_write_keeps_its_mode(
+    tmp_path: Path,
+    existing_mode: int,
+) -> None:
+    """Stage with owner read/write even when the file being replaced lacks them, then restore its mode."""
+    existing = tmp_path / "locked.png"
+    existing.write_bytes(b"previous artifact")
+    existing.chmod(existing_mode)
+
+    result = render_model(
+        source=MODEL_SOURCE,
+        input_shape=(1, 1, 2, 2),
+        output_path=str(existing),
+        options={"show_neurons": False},
+        timeout_seconds=30,
+    )
+
+    assert Path(result["output_path"]) == existing.resolve()
+    assert stat.S_IMODE(existing.stat().st_mode) == existing_mode
+    existing.chmod(0o600)
+    assert existing.read_bytes() != b"previous artifact"
+    assert not list(tmp_path.glob(".visualtorch-mcp-*"))
+
+
+def test_cancellation_check_and_publish_hold_the_cancel_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Publish under the lock that guards cancel_event, so no cancel can land between check and move."""
+    runner = importlib.import_module("visualtorch_mcp.runner")
+    real_publish = runner.publish_artifact
+    cancel_event = threading.Event()
+    cancel_lock = threading.Lock()
+    lock_held_during_publish: list[bool] = []
+
+    def checking_publish(staging_path: Path, output_path: Path) -> None:
+        lock_held_during_publish.append(cancel_lock.locked())
+        real_publish(staging_path, output_path)
+
+    monkeypatch.setattr(runner, "publish_artifact", checking_publish)
+
+    result = render_model(
+        source=MODEL_SOURCE,
+        input_shape=(1, 1, 2, 2),
+        output_path="locked-publish.png",
+        output_dir=str(tmp_path),
+        options={"show_neurons": False},
+        timeout_seconds=30,
+        _cancel_event=cancel_event,
+        _cancel_lock=cancel_lock,
+    )
+
+    assert Path(result["output_path"]).is_file()
+    assert lock_held_during_publish == [True]
+    assert not cancel_lock.locked()
+
+
+def test_cancel_after_the_worker_succeeds_keeps_the_existing_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancel set after the worker has finished, but before publication, must not replace the file."""
+    runner = importlib.import_module("visualtorch_mcp.runner")
+    real_parse = runner._parse_worker_result  # noqa: SLF001 - wrap the step just before publication.
+    cancel_event = threading.Event()
+    cancel_lock = threading.Lock()
+
+    def parse_then_cancel(*args: object) -> dict[str, object]:
+        result = real_parse(*args)
+        with cancel_lock:
+            cancel_event.set()
+        return result
+
+    monkeypatch.setattr(runner, "_parse_worker_result", parse_then_cancel)
+    existing = tmp_path / "kept.png"
+    existing.write_bytes(b"previous artifact")
+
+    with pytest.raises(runner.JobCancelledError):
+        render_model(
+            source=MODEL_SOURCE,
+            input_shape=(1, 1, 2, 2),
+            output_path=str(existing),
+            options={"show_neurons": False},
+            timeout_seconds=30,
+            _cancel_event=cancel_event,
+            _cancel_lock=cancel_lock,
+        )
+
+    assert existing.read_bytes() == b"previous artifact"
+    assert not list(tmp_path.glob(".visualtorch-mcp-*"))
+
+
+def test_empty_pythonpath_entry_keeps_meaning_the_server_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resolve an empty PYTHONPATH entry, which Python reads as the cwd, against the server's cwd."""
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "cwd_model.py").write_text(MODEL_SOURCE + "\n", encoding="utf-8")
+    monkeypatch.chdir(project)
+    # As left by `export PYTHONPATH=$PYTHONPATH:/x` when PYTHONPATH was unset.
+    monkeypatch.setenv("PYTHONPATH", os.pathsep + str(tmp_path / "elsewhere"))
+
+    result = render_model(
+        source="from cwd_model import model",
+        input_shape=(1, 1, 2, 2),
+        output_path="empty-pythonpath.png",
+        output_dir=str(tmp_path / "out"),
+        options={"show_neurons": False},
+        timeout_seconds=30,
+    )
+
+    assert Path(result["output_path"]).is_file()
+
+
+def test_worker_rejects_parent_publishes_without_staging_path(tmp_path: Path) -> None:
+    """Refuse a payload whose staging file nobody would publish or clean up, before running source."""
+    worker = importlib.import_module("visualtorch_mcp.worker")
+    marker = tmp_path / "source-ran"
+    payload = {
+        "job": "render",
+        "source": f"from pathlib import Path\nPath({str(marker)!r}).touch()\n{MODEL_SOURCE}",
+        "input_shape": [1, 1, 2, 2],
+        "style": "graph",
+        "output_path": str(tmp_path / "unpublished.png"),
+        "parent_publishes": True,
+        "options": {"show_neurons": False},
+    }
+
+    with pytest.raises(ValueError, match="parent_publishes requires a staging_path"):
+        worker._run_from_payload(payload)  # noqa: SLF001 - exercise payload validation directly.
+
+    assert not marker.exists()
+    assert not (tmp_path / "unpublished.png").exists()
+    assert not list(tmp_path.glob(".visualtorch-mcp-*"))

@@ -234,6 +234,7 @@ def _run_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if job not in {"render", "animate"}:
         message = f"Unsupported worker job {job!r}. Expected 'render' or 'animate'."
         raise ValueError(message)
+    server_publishes = _server_publishes(payload)
 
     workdir = payload.get("workdir")
     if workdir:
@@ -275,9 +276,6 @@ def _run_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
     options = _coerce_options(namespace, raw_options)
     if job == "animate":
         options = _prepare_animation_options(options, suffix)
-    # The server publishes its staging file itself, and only once this worker has reported
-    # success. A direct invocation has nobody else to move the artifact into place.
-    server_publishes = payload.get("parent_publishes") is True
     staging_path = _resolve_staging_path(payload.get("staging_path"), output_path, suffix)
     try:
         # Render to a fresh, same-directory staging file. This prevents a pre-existing final
@@ -306,6 +304,20 @@ def _run_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
     finally:
         if not server_publishes:
             staging_path.unlink(missing_ok=True)
+
+
+def _server_publishes(payload: dict[str, Any]) -> bool:
+    """Whether the server, not this worker, moves the artifact into place once the job succeeds.
+
+    The server publishes its staging file itself, and only once this worker has reported
+    success. A direct invocation has nobody else to move the artifact into place. The server can
+    only publish, and clean up, a staging file that it reserved and named in the payload.
+    """
+    server_publishes = payload.get("parent_publishes") is True
+    if server_publishes and payload.get("staging_path") is None:
+        message = "parent_publishes requires a staging_path."
+        raise ValueError(message)
+    return server_publishes
 
 
 def _enter_workdir(workdir: str) -> None:
