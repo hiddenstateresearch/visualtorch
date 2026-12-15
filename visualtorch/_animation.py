@@ -11,7 +11,7 @@ this module knows nothing about Box/Circle/ColumnLayout/etc.
 # SPDX-License-Identifier: MIT
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import reduce
 from pathlib import Path
 
@@ -35,6 +35,8 @@ class _AnimationFormat:
     delay_unit_ms: int
     # The `loop` value that plays the animation exactly once, or None to omit `loop` entirely.
     play_once_loop: int | None
+    # Extra keyword arguments for this container's Pillow writer.
+    save_kwargs: dict[str, object] = field(default_factory=dict)
 
 
 # Extensions Pillow can actually animate. A static-only target (`.jpg`, `.bmp`, ...) would otherwise
@@ -46,8 +48,32 @@ _ANIMATION_FORMATS = {
     ".gif": _AnimationFormat("GIF", delay_unit_ms=10, play_once_loop=None),
     ".png": _APNG,  # With save_all set, Pillow writes an APNG - an animated PNG.
     ".apng": _APNG,
-    ".webp": _AnimationFormat("WEBP", delay_unit_ms=1, play_once_loop=1),  # Counts plays, like APNG.
+    # Counts plays, like APNG. Pillow writes WebP lossy by default, which smears text, 1px outlines
+    # and flat fills, so it is written lossless to keep every visible pixel exact.
+    ".webp": _AnimationFormat("WEBP", delay_unit_ms=1, play_once_loop=1, save_kwargs={"lossless": True}),
 }
+
+
+def check_animation_options(to_file: str | None, fade_in_duration: int, fade_in_steps: int) -> None:
+    """Reject a bad output path or fade option before the model is traced.
+
+    Each style's `*_view_animate()` calls this first, so a typo fails fast instead of after a
+    possibly slow trace and layout of the whole model. `animate_frames` checks again, for callers
+    that use it directly.
+    """
+    if not _is_int(fade_in_duration) or fade_in_duration < 0:
+        error_msg = f"fade_in_duration must be an integer >= 0 (0 disables the fade), got {fade_in_duration!r}."
+        raise ValueError(error_msg)
+    if not _is_int(fade_in_steps) or fade_in_steps < 1:
+        error_msg = f"fade_in_steps must be an integer >= 1, got {fade_in_steps!r}."
+        raise ValueError(error_msg)
+    if to_file is not None:
+        _animation_format(to_file)
+
+
+def _is_int(value: object) -> bool:
+    """Whether `value` is an int, not counting bool (which Python treats as one)."""
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def animate_frames(
@@ -79,25 +105,20 @@ def animate_frames(
             so the completed diagram holds on screen before the animation loops.
         loop: Whether the animation loops forever or plays once.
         fade_in_duration: Milliseconds spent fading each newly revealed column in, across up to
-            `fade_in_steps` interpolated frames. 0 (the default) reveals every column instantly,
-            with no interpolated frames. The first column is always drawn immediately: there is no
-            earlier frame to fade it in from.
-        fade_in_steps: How many interpolated frames make up one fade (at least 1). Each one is
-            displayed for about `fade_in_duration / fade_in_steps` milliseconds. Steps never get
-            shorter than 20ms, since browsers slow shorter frame delays down to 100ms: a fade too
-            short for that uses fewer steps (and one 20ms step at the very least).
+            `fade_in_steps` interpolated frames, as an integer. 0 (the default) reveals every
+            column instantly, with no interpolated frames. The first column is always drawn
+            immediately: there is no earlier frame to fade it in from.
+        fade_in_steps: How many interpolated frames make up one fade, as an integer of at least 1.
+            Each one is displayed for about `fade_in_duration / fade_in_steps` milliseconds. Steps
+            never get shorter than 20ms, since browsers slow shorter frame delays down to 100ms: a
+            fade too short for that uses fewer steps (and one 20ms step at the very least).
 
     Returns:
-        list[Image.Image] | None: The rendered frames if `to_file` is None, else None.
+        list[Image.Image] | None: The rendered frames if `to_file` is None, else None. Each frame
+        carries its display time in `frame.info["duration"]`, so the reveal and fade frames keep
+        their own timing when saved with Pillow's GIF or PNG writer and no `duration` argument.
     """
-    if fade_in_duration < 0:
-        error_msg = f"fade_in_duration must be >= 0 (0 disables the fade), got {fade_in_duration}."
-        raise ValueError(error_msg)
-    if fade_in_steps < 1:
-        error_msg = f"fade_in_steps must be at least 1, got {fade_in_steps}."
-        raise ValueError(error_msg)
-    # Validated before rendering anything, so a bad destination fails fast instead of after a
-    # full trace of the model.
+    check_animation_options(to_file, fade_in_duration, fade_in_steps)
     output_format = _animation_format(to_file) if to_file is not None else None
     if n_columns < 1:
         if to_file is None:
@@ -114,6 +135,8 @@ def animate_frames(
         frames, durations = _with_fade_in(frames, durations, step_durations)
 
     if to_file is None or output_format is None:
+        for frame, duration in zip(frames, durations, strict=True):
+            frame.info["duration"] = duration
         return frames
     loop_value = 0 if loop else output_format.play_once_loop
     frames[0].save(
@@ -123,6 +146,7 @@ def animate_frames(
         append_images=frames[1:],
         duration=durations,
         **({} if loop_value is None else {"loop": loop_value}),
+        **output_format.save_kwargs,
     )
     return None
 

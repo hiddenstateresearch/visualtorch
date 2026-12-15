@@ -14,7 +14,7 @@ import aggdraw
 import torch
 from PIL import Image, ImageFont
 
-from ._animation import animate_frames
+from ._animation import animate_frames, check_animation_options
 from ._legend import LegendPosition, place_legend, validate_legend_position
 from .backend import extract_architecture
 from .connectors import compute_skip_levels, draw_connector
@@ -500,7 +500,7 @@ def _graph_view_animate(
     fade_in_duration: int = 0,
     fade_in_steps: int = 5,
 ) -> list[Image.Image] | None:
-    """Generate an animated GIF revealing a graph-style visualization one column at a time.
+    """Generate an animation revealing a graph-style visualization one column at a time.
 
     Every parameter matches `graph_view()` exactly (same behavior, same defaults), plus the 5
     animation-only parameters at the end - see `to_file`/the return value note below for the one
@@ -562,9 +562,9 @@ def _graph_view_animate(
             "bottom-center". Defaults to "bottom-left", which preserves the original layout.
         frame_duration (int, optional): Milliseconds each intermediate frame is displayed.
         final_hold_duration (int, optional): Milliseconds the final, fully-revealed frame is
-            displayed before the GIF loops - gives a viewer time to actually see the complete
+            displayed before the animation loops - gives a viewer time to actually see the complete
             diagram rather than immediately looping.
-        loop (bool, optional): If True, the GIF loops forever. If False, it plays once.
+        loop (bool, optional): If True, the animation loops forever. If False, it plays once.
         fade_in_duration (int, optional): Milliseconds spent fading each newly revealed column
             in, split across `fade_in_steps` interpolated frames. Defaults to 0 - every column
             appears instantly, with no interpolated frames.
@@ -577,11 +577,13 @@ def _graph_view_animate(
         Write to `.png` instead for an animated PNG that keeps the alpha.
 
     Returns:
-        list[Image.Image] | None: The rendered frames (one per column, in reveal order) if
-        `to_file` is None. If `to_file` is given, the animation is written to that path and
-        `None` is returned instead - unlike every static `*_view()`, which always returns the
+        list[Image.Image] | None: The rendered frames (one per column in reveal order, plus any
+        fade frames, each with its display time in `frame.info["duration"]`) if `to_file` is None.
+        If `to_file` is given, the animation is written to that path and `None` is returned
+        instead - unlike every static `*_view()`, which always returns the
         image even when also writing to a file.
     """
+    check_animation_options(to_file, fade_in_duration, fade_in_steps)
     validate_legend_position(legend_position)
 
     setup = _prepare_render(

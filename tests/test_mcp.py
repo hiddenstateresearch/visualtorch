@@ -323,6 +323,23 @@ def test_animate_model_worker_writes_apng_and_webp(tmp_path: Path, suffix: str, 
     assert result["loop"] is loop
 
 
+@pytest.mark.parametrize("suffix", [".gif", ".apng", ".webp"])
+def test_animate_model_worker_reports_unknown_loop_for_one_frame(tmp_path: Path, suffix: str) -> None:
+    """A single frame has no loop count to read back, so `loop` is None rather than a guess."""
+    result = animate_model(
+        source="import torch\nmodel = torch.nn.Sequential(torch.nn.Linear(4, 2))",
+        input_shape=(1, 4),
+        style="flow",
+        output_path=f"single{suffix}",
+        output_dir=str(tmp_path),
+        options={"show_input": False, "loop": True},
+        timeout_seconds=30,
+    )
+
+    assert result["frame_count"] == 1
+    assert result["loop"] is None
+
+
 @pytest.mark.parametrize("style", ["graph", "flow", "lenet"])
 def test_animate_model_worker_forwards_fade_in_options(tmp_path: Path, style: str) -> None:
     """Fade options reach VisualTorch: the same model yields interpolated extra frames."""

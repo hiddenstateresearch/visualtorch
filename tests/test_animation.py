@@ -137,6 +137,15 @@ def _saved_durations(path: object) -> list[int]:
     return durations
 
 
+def _visible_pixels(img: Image.Image) -> bytes:
+    """Every RGBA pixel's bytes, with the color of fully transparent ones blanked out."""
+    rgba = img.convert("RGBA")
+    visible = rgba.getchannel("A").point(lambda alpha: 255 if alpha else 0)
+    blanked = Image.new("RGBA", rgba.size)
+    blanked.paste(rgba, mask=visible)
+    return blanked.tobytes()
+
+
 def _difference_from(img: Image.Image, reference: Image.Image) -> int:
     """Total per-channel difference between two frames, as a proxy for "how far apart they are"."""
     return sum(ImageStat.Stat(ImageChops.difference(img.convert("RGB"), reference.convert("RGB"))).sum)
@@ -559,12 +568,87 @@ def test_animate_frames_with_no_columns(fade_in_duration: int, tmp_path: object)
         {"fade_in_duration": -1},
         {"fade_in_duration": _FADE_DURATION, "fade_in_steps": 0},
         {"fade_in_steps": 0},
+        {"fade_in_duration": 50.0},
+        {"fade_in_duration": True},
+        {"fade_in_duration": _FADE_DURATION, "fade_in_steps": 2.0},
     ],
 )
 def test_animate_rejects_invalid_fade_options(kwargs: dict, sequential_model: nn.Module) -> None:
-    """A negative duration or a step count of zero should raise, not silently misbehave."""
+    """A negative, zero-step, or non-integer fade option should raise, not silently misbehave."""
     with pytest.raises(ValueError, match="fade_in"):
         animate(sequential_model, (1, 3, 8, 8), style="flow", **kwargs)
+
+
+class _UntraceableModel(nn.Module):
+    """A model whose forward pass fails, to prove an option was rejected before any trace."""
+
+    def forward(self, _x: torch.Tensor) -> torch.Tensor:
+        error_msg = "the model was traced before its animation options were checked"
+        raise AssertionError(error_msg)
+
+
+@pytest.mark.parametrize("style", _STYLES)
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"to_file": "reveal.jpg"}, "Unsupported animation output format"),
+        ({"fade_in_duration": -1}, "fade_in_duration"),
+        ({"fade_in_steps": 0}, "fade_in_steps"),
+    ],
+)
+def test_bad_animation_options_fail_before_tracing(style: str, kwargs: dict, match: str) -> None:
+    """A bad destination or fade option fails fast, without tracing the model first."""
+    with pytest.raises(ValueError, match=match):
+        animate(_UntraceableModel(), (1, 3, 8, 8), style=style, **kwargs)
+
+
+@pytest.mark.parametrize("style", _STYLES)
+def test_returned_frames_carry_their_durations(style: str, sequential_model: nn.Module, tmp_path: object) -> None:
+    """Each returned frame stores its delay, so saving them with no `duration` keeps the fade timing."""
+    frames = animate(
+        sequential_model,
+        (1, 3, 8, 8),
+        style=style,
+        frame_duration=200,
+        final_hold_duration=700,
+        fade_in_duration=_FADE_DURATION,
+        fade_in_steps=_FADE_STEPS,
+    )
+    out_path = tmp_path / "resaved.gif"
+    animate(
+        sequential_model,
+        (1, 3, 8, 8),
+        style=style,
+        to_file=str(out_path),
+        frame_duration=200,
+        final_hold_duration=700,
+        fade_in_duration=_FADE_DURATION,
+        fade_in_steps=_FADE_STEPS,
+    )
+    expected = _saved_durations(out_path)
+
+    assert [frame.info["duration"] for frame in frames] == expected
+    frames[0].save(out_path, save_all=True, append_images=frames[1:])
+    assert _saved_durations(out_path) == expected
+
+
+@pytest.mark.parametrize("style", _STYLES)
+def test_webp_output_is_lossless(style: str, sequential_model: nn.Module, tmp_path: object) -> None:
+    """WebP is written lossless, so every visible pixel of every frame survives the file exactly.
+
+    Pillow's default lossy WebP would smear text, outlines and flat fills.
+    """
+    kwargs = {"background_fill": (255, 255, 255, 0), "fade_in_duration": _FADE_DURATION, "fade_in_steps": _FADE_STEPS}
+    frames = animate(sequential_model, (1, 3, 8, 8), style=style, **kwargs)
+    out_path = tmp_path / "reveal.webp"
+    animate(sequential_model, (1, 3, 8, 8), style=style, to_file=str(out_path), **kwargs)
+
+    with Image.open(out_path) as saved:
+        assert saved.n_frames == len(frames)
+        for index, frame in enumerate(frames):
+            saved.seek(index)
+            # A fully transparent pixel's color is invisible, and lossless WebP may drop it.
+            assert _visible_pixels(saved) == _visible_pixels(frame)
 
 
 @pytest.mark.parametrize("style", _STYLES)

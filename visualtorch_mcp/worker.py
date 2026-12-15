@@ -204,15 +204,29 @@ def _artifact_metadata(output_path: Path, job: JobKind, style: str) -> dict[str,
                     {
                         "frame_count": frame_count,
                         "durations_ms": durations,
-                        # APNG and WebP store 0 for forever. A play-once GIF carries no loop
-                        # extension at all, so a missing value means False.
-                        "loop": artifact.info.get("loop") == 0,
+                        "loop": _read_loop(artifact, frame_count),
                     },
                 )
             return metadata
     except (OSError, SyntaxError) as exc:
         message = f"VisualTorch produced an unreadable {expected_format} artifact at {output_path}."
         raise RuntimeError(message) from exc
+
+
+def _read_loop(artifact: Image.Image, frame_count: int) -> bool | None:
+    """Whether a saved animation loops forever, or None when the file can't tell.
+
+    A single frame has nothing to loop, and Pillow doesn't keep a loop count for it: it writes a
+    one-frame APNG as a plain PNG, and reads any one-frame WebP back with `loop=1`. All three
+    formats store 0 for forever. A play-once GIF carries no loop extension at all, so a missing
+    value means False there, but only there.
+    """
+    if frame_count < 2:
+        return None
+    raw_loop = artifact.info.get("loop")
+    if raw_loop is None:
+        return False if artifact.format == "GIF" else None
+    return raw_loop == 0
 
 
 def _resolve_staging_path(value: object, output_path: Path, suffix: str) -> Path:

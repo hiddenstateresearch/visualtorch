@@ -184,7 +184,8 @@ A successful tool result is structured data containing at least:
 | `bytes`           | Generated file size.                                                 |
 
 Static results also report the Pillow `mode` when available. Animation results additionally report
-`frame_count`, `durations_ms`, and `loop`, read back from the generated animation. Hosts should use the
+`frame_count`, `durations_ms`, and `loop`, read back from the generated animation. `loop` is `null` when
+the file can't tell, as for a single-frame animation, which has nothing to loop. Hosts should use the
 returned metadata instead of inferring format, dimensions, or timing from the request.
 
 ## Resources
