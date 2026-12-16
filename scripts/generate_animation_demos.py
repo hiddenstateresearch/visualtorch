@@ -3,9 +3,11 @@
 Renders one small model with a skip connection through `visualtorch.animate()` for each style, so
 each style's `plot_animated_*.py` gallery example has a real, versioned GIF to embed
 (sphinx-gallery can't capture a GIF via its default matplotlib scraper, so these are pre-generated
-and committed rather than produced during the doc build). Also saves each demo's last frame (the
-fully-revealed diagram) as a static PNG, used as the gallery thumbnail via that example's
-`# sphinx_gallery_thumbnail_path` directive.
+and committed rather than produced during the doc build). The demos cross-fade each newly revealed
+column in, so the committed GIFs exercise the `fade_in_duration` path too.
+
+Also saves each demo's last frame (the fully-revealed diagram) as a static PNG, used as the gallery
+thumbnail via that example's `# sphinx_gallery_thumbnail_path` directive.
 
 Usage: `python scripts/generate_animation_demos.py` from anywhere - writes directly to
 `docs/source/_static/images/animations/`.
@@ -26,6 +28,11 @@ if TYPE_CHECKING:
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ANIMATION_DIR = REPO_ROOT / "docs" / "source" / "_static" / "images" / "animations"
+
+# Cross-fade each newly revealed column in over 400ms, in 4 interpolated frames of 100ms - long
+# enough to read as a fade when the demos are played back at their 600ms frame duration.
+FADE_IN_DURATION = 400
+FADE_IN_STEPS = 4
 
 
 class ResidualBlock(nn.Module):
@@ -62,18 +69,32 @@ def main() -> None:
     }
 
     for style, kwargs in demo_kwargs.items():
+        gif_path = ANIMATION_DIR / f"{style}_animated_demo.gif"
+        # Let animate() write the GIF itself, so it applies the per-frame durations (including the
+        # fade steps) rather than flattening every frame to one delay.
+        visualtorch.animate(
+            model,
+            input_shape,
+            style=style,
+            to_file=str(gif_path),
+            frame_duration=600,
+            final_hold_duration=1500,
+            fade_in_duration=FADE_IN_DURATION,
+            fade_in_steps=FADE_IN_STEPS,
+            loop=True,
+            **kwargs,
+        )
+        print(gif_path)
+
+        # The last frame (fully revealed diagram) makes a far more informative gallery
+        # thumbnail than the first (which is just the input node, mostly blank). Rendered without
+        # the fade, so the thumbnail is the completed diagram rather than a mid-fade stage.
         frames = visualtorch.animate(model, input_shape, style=style, **kwargs)
         assert frames is not None  # to_file wasn't passed, so a frame list is always returned
 
-        gif_path = ANIMATION_DIR / f"{style}_animated_demo.gif"
-        frames[0].save(gif_path, save_all=True, append_images=frames[1:], duration=600, loop=0)
-        print(gif_path, frames[0].size)
-
-        # The last frame (fully revealed diagram) makes a far more informative gallery
-        # thumbnail than the first (which is just the input node, mostly blank).
         thumbnail_path = ANIMATION_DIR / f"{style}_animated_demo_thumbnail.png"
         frames[-1].convert("RGB").save(thumbnail_path)
-        print(thumbnail_path)
+        print(thumbnail_path, frames[-1].size)
 
 
 if __name__ == "__main__":

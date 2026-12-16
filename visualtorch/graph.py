@@ -14,7 +14,7 @@ import aggdraw
 import torch
 from PIL import Image, ImageFont
 
-from ._animation import animate_frames
+from ._animation import animate_frames, check_animation_options
 from ._legend import LegendPosition, place_legend, validate_legend_position
 from .backend import extract_architecture
 from .connectors import compute_skip_levels, draw_connector
@@ -497,10 +497,12 @@ def _graph_view_animate(
     frame_duration: int = 600,
     final_hold_duration: int = 1500,
     loop: bool = True,
+    fade_in_duration: int = 0,
+    fade_in_steps: int = 5,
 ) -> list[Image.Image] | None:
-    """Generate an animated GIF revealing a graph-style visualization one column at a time.
+    """Generate an animation revealing a graph-style visualization one column at a time.
 
-    Every parameter matches `graph_view()` exactly (same behavior, same defaults), plus the 3
+    Every parameter matches `graph_view()` exactly (same behavior, same defaults), plus the 5
     animation-only parameters at the end - see `to_file`/the return value note below for the one
     behavioral difference.
 
@@ -515,8 +517,11 @@ def _graph_view_animate(
             `nn.Embedding`, which rejects a float index tensor): pass `torch.long`, or - for a
             model with multiple input tensors of different kinds - a tuple of per-tensor dtypes,
             e.g. `(torch.long, None)`.
-        to_file (str, optional): Path to write the animated GIF to. See the Returns note below -
-            unlike `graph_view()`, providing None returns the frame list instead of writing a file.
+        to_file (str, optional): Path to write the animation to. The format comes from the
+            extension: `.gif` for a GIF, `.png`/`.apng` for an animated PNG, which keeps full
+            color and alpha where GIF quantizes to 256 colors and flattens translucency, or
+            `.webp` for an animated WebP. Any other extension raises ValueError. Unlike
+            `graph_view()`, providing None returns the frame list instead of writing a file.
         color_map (dict, optional): Dict defining fill and outline for each layer by class type. Will fallback
             to default values for not specified classes.
         palette (str, optional): Named color palette used as the fallback for any layer type not
@@ -557,21 +562,28 @@ def _graph_view_animate(
             "bottom-center". Defaults to "bottom-left", which preserves the original layout.
         frame_duration (int, optional): Milliseconds each intermediate frame is displayed.
         final_hold_duration (int, optional): Milliseconds the final, fully-revealed frame is
-            displayed before the GIF loops - gives a viewer time to actually see the complete
+            displayed before the animation loops - gives a viewer time to actually see the complete
             diagram rather than immediately looping.
-        loop (bool, optional): If True, the GIF loops forever. If False, it plays once.
+        loop (bool, optional): If True, the animation loops forever. If False, it plays once.
+        fade_in_duration (int, optional): Milliseconds spent fading each newly revealed column
+            in, split across `fade_in_steps` interpolated frames. Defaults to 0 - every column
+            appears instantly, with no interpolated frames.
+        fade_in_steps (int, optional): How many interpolated frames make up one fade. Defaults to
+            5, and must be at least 1. A fade too short for 20ms steps uses fewer; see `animate()`.
 
     Note:
         GIF output does not support full alpha transparency - a translucent `background_fill` is
         flattened by the GIF format itself, unlike the static `*_view()` functions' PNG output.
+        Write to `.png` instead for an animated PNG that keeps the alpha.
 
     Returns:
-        list[Image.Image] | None: The rendered frames (one per column, in reveal order) if
-        `to_file` is None. If `to_file` is given, the GIF is written to that path and `None` is
-        returned instead - unlike every static `*_view()`, which always returns the image even
-        when also writing to a file. `to_file` should end in `.gif`; a mismatched extension will
-        not raise, it will silently save only the first frame.
+        list[Image.Image] | None: The rendered frames (one per column in reveal order, plus any
+        fade frames, each with its display time in `frame.info["duration"]`) if `to_file` is None.
+        If `to_file` is given, the animation is written to that path and `None` is returned
+        instead - unlike every static `*_view()`, which always returns the
+        image even when also writing to a file.
     """
+    check_animation_options(to_file, fade_in_duration, fade_in_steps)
     validate_legend_position(legend_position)
 
     setup = _prepare_render(
@@ -622,6 +634,8 @@ def _graph_view_animate(
         frame_duration=frame_duration,
         final_hold_duration=final_hold_duration,
         loop=loop,
+        fade_in_duration=fade_in_duration,
+        fade_in_steps=fade_in_steps,
     )
 
 
