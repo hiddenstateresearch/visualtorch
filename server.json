@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.hiddenstateresearch/visualtorch",
   "title": "VisualTorch",
-  "description": "Render PyTorch architecture diagrams and animated GIF reveals from trusted model source.",
+  "description": "Render PyTorch architecture diagrams and animated GIF/APNG/WebP reveals from trusted model source.",
   "websiteUrl": "https://visualtorch.readthedocs.io/en/latest/markdown/get_started/mcp.html",
   "repository": {
     "url": "https://github.com/hiddenstateresearch/visualtorch",

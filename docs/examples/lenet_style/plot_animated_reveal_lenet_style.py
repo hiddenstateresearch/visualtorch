@@ -7,6 +7,11 @@ at a time instead of all at once. Parallel branches at the same depth reveal tog
 same frame, correctly implying they happen simultaneously - a skip connection stays hidden until
 its merge point is reached, then draws in exactly as it would in the static image.
 
+Pass ``fade_in_duration`` to cross-fade each newly revealed column in over that many
+milliseconds, split across ``fade_in_steps`` interpolated frames, instead of letting it pop in.
+The GIF below uses a short fade; leave ``fade_in_duration`` at its default of 0 to reveal every
+column instantly.
+
 The model here is the same residual block used elsewhere in this gallery, since a merge point is
 the most interesting thing to watch animate in.
 
@@ -45,10 +50,11 @@ class ResidualBlock(nn.Module):
 model = ResidualBlock(channels=8)
 input_shape = (1, 8, 16, 16)
 
-# Returns a list[Image.Image], one per column, in reveal order - pass to_file="your_path.gif" to
-# save it directly as an animated GIF instead.
+# Returns a list[Image.Image] - one per column, in reveal order, plus the interpolated fade
+# frames - and pass to_file="your_path.gif" to save the GIF directly instead.
 # frame_duration controls intermediate frames, final_hold_duration controls the completed frame,
-# and loop controls whether a saved GIF repeats.
+# loop controls whether a saved GIF repeats, and fade_in_duration cross-fades each newly revealed
+# column in over that many milliseconds (0, the default, reveals instantly).
 frames = visualtorch.animate(
     model,
     input_shape,
@@ -57,4 +63,6 @@ frames = visualtorch.animate(
     frame_duration=500,
     final_hold_duration=1500,
     loop=True,
+    fade_in_duration=400,
+    fade_in_steps=4,
 )
